@@ -108,7 +108,7 @@ fn enumerate_bus_slot(bus: u8, slot: u8) {
             let bar0 = read_bar64(bus, slot, func, 0x10);
             crate::drivers::storage::nvme::NvmeController::new(bar_to_virt(bar0), bus, slot, func);
             #[cfg(target_arch = "x86_64")]
-            crate::vdso_set_kernel_flag(crate::vdso::kernel_flags::HAS_NVME);
+            crate::vdso_accumulate_preinit_flag(crate::vdso::kernel_flags::HAS_NVME);
         }
 
         if class_code == 0x01 && subclass == 0x06 {
@@ -183,7 +183,7 @@ fn enumerate_bus_slot(bus: u8, slot: u8) {
                 crate::drivers::gpu::virtio_gpu::init(io_base);
             }
             #[cfg(target_arch = "x86_64")]
-            crate::vdso_set_kernel_flag(crate::vdso::kernel_flags::HAS_VIRTIO_GPU);
+            crate::vdso_accumulate_preinit_flag(crate::vdso::kernel_flags::HAS_VIRTIO_GPU);
         }
 
         if vendor_id == 0x1AF4 && device_id == 0x1000 {
@@ -235,7 +235,7 @@ fn enumerate_bus_slot(bus: u8, slot: u8) {
             xhci.init();
             crate::drivers::usb::register_xhci(xhci);
             #[cfg(target_arch = "x86_64")]
-            crate::vdso_set_kernel_flag(crate::vdso::kernel_flags::HAS_XHCI);
+            crate::vdso_accumulate_preinit_flag(crate::vdso::kernel_flags::HAS_XHCI);
         }
 
         #[cfg(feature = "uhci")]

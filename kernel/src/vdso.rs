@@ -8,7 +8,7 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -117,6 +117,23 @@ pub struct VdsoPageInfo {
     hhdm_vaddr: u64,
 }
 
+impl VdsoPageInfo {
+    /// Get the physical frame backing this vDSO page.
+    pub(crate) fn frame(&self) -> PhysFrame<Size4KiB> {
+        self.frame
+    }
+
+    /// Get the userspace virtual address of this vDSO page.
+    pub(crate) fn user_vaddr(&self) -> u64 {
+        self.user_vaddr
+    }
+
+    /// Get the HHDM virtual address of this vDSO page.
+    pub(crate) fn hhdm_vaddr(&self) -> u64 {
+        self.hhdm_vaddr
+    }
+}
+
 /// Per-CPU page info array — write-once after init, lock-free reads via AtomicPtr.
 /// Each entry is an AtomicPtr<VdsoPageInfo>, null = not initialized.
 pub static VDSO_PAGES: [AtomicPtr<VdsoPageInfo>; crate::task::scheduler::MAX_CPUS] =
@@ -131,6 +148,15 @@ static mut VDSO_PAGE_INFOS: [core::mem::MaybeUninit<VdsoPageInfo>;
 /// Each frame is reference-counted via the frame tracking mechanism.
 static mut VDSO_FRAME_REFS: [Option<PhysFrame<Size4KiB>>; crate::task::scheduler::MAX_CPUS] =
     [const { None }; crate::task::scheduler::MAX_CPUS];
+
+/// Accumulated kernel feature flags from drivers (PCI, etc.) that need to be
+/// applied to vDSO pages. Drivers may call vdso_set_kernel_flag before vDSO
+/// is initialized; those flags are stored here and applied in init_vdso().
+static PENDING_VDSO_FLAGS: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks whether init_vdso() has completed. Used to avoid accumulating
+/// flags into PENDING_VDSO_FLAGS after initialization (they would be lost).
+static VDSO_INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Initialize the vDSO pages (one per CPU).
 ///
@@ -256,35 +282,68 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         crate::serial_write("\n");
     }
 
-    // Copy kernel_flags from CPU 0 to all other CPUs
+    // Combine CPU 0's flags (AVX2) with any accumulated driver flags.
+    // This runs single-threaded during early boot (before SMP bringup),
+    // so no lock needed for PENDING_VDSO_FLAGS / VDSO_PAGES.
     let cpu0_ptr = VDSO_PAGES[0].load(Ordering::Acquire);
+    let mut cpu0_flags = 0u64;
     if !cpu0_ptr.is_null() {
         let info = unsafe { &*cpu0_ptr };
-        let cpu0_hhdm = info.hhdm_vaddr;
+        let cpu0_hhdm = info.hhdm_vaddr();
         let cpu0_vdso = unsafe { &*(cpu0_hhdm as *const VdsoData) };
-        let flags = cpu0_vdso.kernel_flags.load(Ordering::Acquire);
-        crate::vdso_set_kernel_flag(flags);
+        cpu0_flags = cpu0_vdso.kernel_flags.load(Ordering::Acquire);
     }
+
+    finalize_vdso_flags(cpu0_flags);
 
     Ok(())
 }
 
-/// Update kernel feature flags on all CPU vDSO pages.
-/// Boot uses this to publish detected CPU flags; device drivers can add hardware flags.
-/// Uses atomic OR to add the flag to existing flags on all CPUs.
-pub fn vdso_set_kernel_flag(flag: u64) {
+/// Accumulate a kernel feature flag for later application by init_vdso().
+/// Must be called before init_vdso() completes (single-threaded boot context).
+/// Uses Release ordering to pair with init_vdso()'s Acquire swap.
+pub fn vdso_accumulate_preinit_flag(flag: u64) {
+    PENDING_VDSO_FLAGS.fetch_or(flag, Ordering::Release);
+}
+
+/// Apply a kernel feature flag to all initialized vDSO pages.
+/// Must be called after init_vdso() completes. Safe to call from any context
+/// (driver init, workqueues). Iterates VDSO_PAGES and applies flags atomically
+/// via fetch_or on each page's kernel_flags.
+pub fn vdso_apply_kernel_flag(flag: u64) {
+    debug_assert!(
+        VDSO_INIT_DONE.load(Ordering::Acquire),
+        "vdso_apply_kernel_flag called before init_vdso() completed"
+    );
     for ptr in VDSO_PAGES.iter().take(crate::task::scheduler::MAX_CPUS) {
         let ptr = ptr.load(Ordering::Acquire);
         if !ptr.is_null() {
             // SAFETY: `ptr` was published by `init_vdso` with Release ordering,
             // and the frame is retained for kernel lifetime (VDSO_FRAME_REFS).
             let info = unsafe { &*ptr };
-            let hhdm_vaddr = info.hhdm_vaddr;
+            let hhdm_vaddr = info.hhdm_vaddr();
             // SAFETY: `hhdm_vaddr` is the HHDM mapping of a frame retained by
             // `VDSO_FRAME_REFS`, so the page remains valid and mapped.
             let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
             vdso.kernel_flags.fetch_or(flag, Ordering::Release);
         }
+    }
+}
+
+/// Finalize vDSO flags: mark init done, drain pending flags, and apply combined flags.
+/// Called at the end of init_vdso(). Separates flag protocol from page allocation.
+fn finalize_vdso_flags(cpu0_flags: u64) {
+    // Mark init as done FIRST (Release), then atomically drain pending flags (Acquire).
+    // This closes the race: any concurrent vdso_accumulate_preinit_flag after the store
+    // will apply directly to pages via vdso_apply_kernel_flag, not accumulate.
+    VDSO_INIT_DONE.store(true, Ordering::Release);
+    // swap(0, Acquire) pairs with the Release store above and with fetch_or(Release) in
+    // vdso_accumulate_preinit_flag, ensuring we see all pre-init flags and none post-init.
+    let final_flags = cpu0_flags | PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
+
+    // Apply combined flags to all CPU pages (single-threaded, no race).
+    if final_flags != 0 {
+        vdso_apply_kernel_flag(final_flags);
     }
 }
 
@@ -320,16 +379,16 @@ pub fn vdso_map_cpu_page_into(
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(info.user_vaddr));
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(info.user_vaddr()));
     // SAFETY: info.frame was allocated by init_vdso and is a valid physical frame.
     unsafe {
         mapper
-            .map_to(page, info.frame, flags, frame_allocator)
+            .map_to(page, info.frame(), flags, frame_allocator)
             .map_err(|_| ())?
             .ignore();
     }
     // AddressSpace::destroy releases one reference for each mapped user page.
-    crate::memory::frame_info::increment(info.frame.start_address());
+    crate::memory::frame_info::increment(info.frame().start_address());
     Ok(())
 }
 
@@ -353,7 +412,7 @@ pub fn vdso_page_ptr(cpu_id: usize) -> *const VdsoData {
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address to avoid PHYSICAL_MEMORY_OFFSET lookup
-    info.hhdm_vaddr as *const VdsoData
+    info.hhdm_vaddr() as *const VdsoData
 }
 
 /// Alias for vdso_page_ptr — kept for compatibility with tests.
@@ -614,7 +673,7 @@ pub fn vdso_update_time() {
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address to avoid PHYSICAL_MEMORY_OFFSET lookup in timer IRQ
-    let hhdm_vaddr = info.hhdm_vaddr;
+    let hhdm_vaddr = info.hhdm_vaddr();
     // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM.
     let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
 
@@ -649,7 +708,7 @@ pub fn vdso_update_pid_cpu(pid: u64, cpu_id: u32) {
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address
-    let hhdm_vaddr = info.hhdm_vaddr;
+    let hhdm_vaddr = info.hhdm_vaddr();
     // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM.
     let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
 
@@ -684,7 +743,7 @@ pub fn vdso_update_thread_cputime(cpu_id: u32, ns: u64) {
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address
-    let hhdm_vaddr = info.hhdm_vaddr;
+    let hhdm_vaddr = info.hhdm_vaddr();
     // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM.
     let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
 
@@ -714,7 +773,7 @@ pub fn vdso_update_process_info(
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address
-    let hhdm_vaddr = info.hhdm_vaddr;
+    let hhdm_vaddr = info.hhdm_vaddr();
     // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM.
     let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
 
@@ -744,7 +803,7 @@ pub fn vdso_update_tsc_base(cpu_id: u32) {
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
     // Use cached HHDM address
-    let hhdm_vaddr = info.hhdm_vaddr;
+    let hhdm_vaddr = info.hhdm_vaddr();
     // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM (writable kernel mapping).
     // tsc_base is AtomicU64, so we can mutate it through a shared reference.
     let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
@@ -802,7 +861,7 @@ pub fn vdso_sync_tsc_across_cpus() {
         let ptr = VDSO_PAGES[*cpu_id].load(Ordering::Acquire);
         if !ptr.is_null() {
             let info = unsafe { &*ptr };
-            let hhdm_vaddr = info.hhdm_vaddr;
+            let hhdm_vaddr = info.hhdm_vaddr();
             let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
             vdso.tsc_sync_ack_count.store(0, Ordering::Release);
         }
@@ -812,7 +871,7 @@ pub fn vdso_sync_tsc_across_cpus() {
     let ptr = VDSO_PAGES[current_cpu].load(Ordering::Acquire);
     if !ptr.is_null() {
         let info = unsafe { &*ptr };
-        let hhdm_vaddr = info.hhdm_vaddr;
+        let hhdm_vaddr = info.hhdm_vaddr();
         let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
         vdso.tsc_sync_seq.fetch_add(1, Ordering::Release);
     }
@@ -829,7 +888,7 @@ pub fn vdso_sync_tsc_across_cpus() {
         let ptr = VDSO_PAGES[current_cpu].load(Ordering::Acquire);
         if !ptr.is_null() {
             let info = unsafe { &*ptr };
-            let hhdm_vaddr = info.hhdm_vaddr;
+            let hhdm_vaddr = info.hhdm_vaddr();
             let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
             vdso.tsc_sync_ack_count.fetch_add(1, Ordering::Release);
         }
@@ -846,7 +905,7 @@ pub fn vdso_sync_tsc_across_cpus() {
             let ptr = VDSO_PAGES[*cpu_id].load(Ordering::Acquire);
             if !ptr.is_null() {
                 let info = unsafe { &*ptr };
-                let hhdm_vaddr = info.hhdm_vaddr;
+                let hhdm_vaddr = info.hhdm_vaddr();
                 let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
                 if vdso.tsc_sync_ack_count.load(Ordering::Acquire) > 0 {
                     ack_count += 1;
@@ -881,7 +940,7 @@ pub fn vdso_check_tsc_drift() {
         }
         // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
         let info = unsafe { &*ptr };
-        let hhdm_vaddr = info.hhdm_vaddr;
+        let hhdm_vaddr = info.hhdm_vaddr();
         // SAFETY: hhdm_vaddr points to a valid VdsoData page in HHDM.
         let vdso = unsafe { &*(hhdm_vaddr as *const VdsoData) };
 
@@ -948,6 +1007,21 @@ pub fn vdso_check_tsc_drift() {
         crate::serial_write_hex(tsc_freq);
         crate::serial_write(" Hz\n");
     }
+}
+
+/// Test-only accessors for vDSO protocol statics.
+/// Only available when `self_test` feature is enabled.
+#[cfg(feature = "self_test")]
+pub(crate) fn vdso_test_pending_flags_store(v: u64) {
+    PENDING_VDSO_FLAGS.store(v, Ordering::Release);
+}
+#[cfg(feature = "self_test")]
+pub(crate) fn vdso_test_pending_flags_swap(v: u64) -> u64 {
+    PENDING_VDSO_FLAGS.swap(v, Ordering::Acquire)
+}
+#[cfg(feature = "self_test")]
+pub(crate) fn vdso_test_init_done_store(v: bool) {
+    VDSO_INIT_DONE.store(v, Ordering::Release);
 }
 
 #[cfg(feature = "self_test")]

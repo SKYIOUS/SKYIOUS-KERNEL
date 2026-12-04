@@ -1523,6 +1523,47 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Verify that vdso_accumulate_preinit_flag called BEFORE init_vdso() accumulates
+/// flags and applies them to all CPU pages after initialization.
+/// This tests the PENDING_VDSO_FLAGS path.
+#[cfg(feature = "self_test")]
+pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
+    use crate::vdso::vdso_accumulate_preinit_flag;
+    use crate::tests::vdso_tests::vdso_test_support::{reset_vdso_init_state, finalize_vdso_flags_for_test, apply_flags_to_all_pages, verify_flag_on_all_pages, clear_flag_from_all_pages};
+
+    // Reset test state (only safe in single-threaded test context)
+    reset_vdso_init_state();
+
+    // Call vdso_accumulate_preinit_flag BEFORE init_vdso would run (simulated by
+    // manually calling the flag function with VDSO_INIT_DONE=false).
+    // Use a test flag value in high bits (60) that doesn't conflict with real flags (bits 0-15).
+    const TEST_FLAG: u64 = 1 << 60;
+    vdso_accumulate_preinit_flag(TEST_FLAG);
+
+    // Verify flag was accumulated in PENDING_VDSO_FLAGS
+    // (We can't directly access PENDING_VDSO_FLAGS anymore, but we can verify
+    // by checking it gets applied correctly after finalize)
+    
+    // Now simulate init_vdso() completing:
+    // 1. Read accumulated flags (atomically drain with swap)
+    // 2. Mark init done
+    let accumulated = finalize_vdso_flags_for_test();
+    if (accumulated & TEST_FLAG) == 0 {
+        return Err("pre-init flag not accumulated in PENDING_VDSO_FLAGS");
+    }
+
+    // 3. Apply flags to all CPU pages (what init_vdso actually does)
+    apply_flags_to_all_pages(accumulated);
+
+    // Verify flag appears on all CPU pages
+    verify_flag_on_all_pages(TEST_FLAG)?;
+
+    // Clean up test flag from pages (so it doesn't affect other tests)
+    clear_flag_from_all_pages(TEST_FLAG);
+
+    Ok(())
+}
+
 /// Verify CLOCK_SKYIOUS_PROCESS_INFO (104) - per-process info.
 pub fn test_vdso_skyious_process_info() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
@@ -1618,6 +1659,10 @@ pub fn register() {
     register("vdso:skyious_kernel_flags", test_vdso_skyious_kernel_flags);
     register("vdso:skyious_process_info", test_vdso_skyious_process_info);
 
+    // Pre-init flag accumulation test
+    #[cfg(feature = "self_test")]
+    register("vdso:preinit_flag_accum", test_vdso_preinit_flag_accumulation);
+
     // COARSE clock selftests (P1)
     register(
         "vdso:clock_getres_coarse_mono",
@@ -1644,4 +1689,68 @@ pub fn register() {
         "vdso_bench:cputime_syscall",
         test_vdso_bench_cputime_syscall,
     );
+}
+
+// Test helper functions for vDSO flag protocol (self_test only)
+#[cfg(feature = "self_test")]
+mod vdso_test_support {
+    use crate::vdso::{vdso_test_pending_flags_store, vdso_test_pending_flags_swap, vdso_test_init_done_store, VDSO_PAGES};
+    use crate::task::scheduler::MAX_CPUS;
+    use core::sync::atomic::Ordering;
+
+    /// Reset vDSO initialization state for testing.
+    pub fn reset_vdso_init_state() {
+        vdso_test_pending_flags_store(0);
+        vdso_test_init_done_store(false);
+    }
+
+    /// Atomically drain pending flags and mark init done (matching init_vdso logic).
+    /// Returns the accumulated flags.
+    pub fn finalize_vdso_flags_for_test() -> u64 {
+        let accumulated = vdso_test_pending_flags_swap(0);
+        vdso_test_init_done_store(true);
+        accumulated
+    }
+
+    /// Apply flags to all initialized vDSO pages (matching init_vdso logic).
+    pub fn apply_flags_to_all_pages(flags: u64) {
+        for cpu_id in 0..MAX_CPUS {
+            let ptr = VDSO_PAGES[cpu_id].load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
+                let info = unsafe { &*ptr };
+                let hhdm_vaddr = info.hhdm_vaddr();
+                // SAFETY: hhdm_vaddr is the HHDM mapping of a frame retained by VDSO_FRAME_REFS.
+                let vdso = unsafe { &*(hhdm_vaddr as *const crate::vdso::VdsoData) };
+                vdso.kernel_flags.fetch_or(flags, Ordering::Release);
+            }
+        }
+    }
+
+    /// Verify a flag is present on all CPU vDSO pages.
+    pub fn verify_flag_on_all_pages(flag: u64) -> Result<(), &'static str> {
+        for cpu_id in 0..MAX_CPUS {
+            let ptr = crate::vdso::vdso_page_ptr(cpu_id);
+            if ptr.is_null() {
+                return Err("vDSO page not initialized for CPU");
+            }
+            let vdso = unsafe { &*ptr };
+            let flags = vdso.kernel_flags.load(Ordering::Acquire);
+            if (flags & flag) == 0 {
+                return Err("flag not applied to CPU page");
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear a test flag from all CPU pages.
+    pub fn clear_flag_from_all_pages(flag: u64) {
+        for cpu_id in 0..MAX_CPUS {
+            let ptr = crate::vdso::vdso_page_ptr(cpu_id);
+            if !ptr.is_null() {
+                let vdso = unsafe { &*ptr };
+                vdso.kernel_flags.fetch_and(!flag, Ordering::Release);
+            }
+        }
+    }
 }

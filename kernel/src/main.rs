@@ -223,8 +223,8 @@ pub(crate) use kaslr::{init_kaslr, KASLR_APPLIED, KASLR_DEBUG_SLIDE, KERNEL_SLID
 mod vdso;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use vdso::{
-    vdso_page, vdso_read_tsc_time, vdso_set_kernel_flag, vdso_update_pid_cpu,
-    vdso_update_process_info, vdso_update_thread_cputime,
+    vdso_page, vdso_read_tsc_time, vdso_accumulate_preinit_flag,
+    vdso_update_pid_cpu, vdso_update_process_info, vdso_update_thread_cputime,
 };
 #[cfg(not(target_arch = "aarch64"))]
 // ponytail: F2.2 — keyboard PS/2 surface; see ADR-029-syscall-module-lint-hygiene.md
