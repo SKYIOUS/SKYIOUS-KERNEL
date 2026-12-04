@@ -81,6 +81,7 @@ pub fn bpf_helper_get_prandom_u32() -> u32 {
 }
 
 // Helper function 7: get_smp_processor_id — current CPU ID
+#[cfg(target_arch = "x86_64")]
 pub fn bpf_helper_get_smp_processor_id() -> u64 {
     crate::smp::get_cpu_id() as u64
 }

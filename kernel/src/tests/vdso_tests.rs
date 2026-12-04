@@ -344,33 +344,28 @@ pub fn test_vdso_seqlock_retry() -> Result<(), &'static str> {
     let seq1 = vdso.seq.load(Ordering::Acquire);
     let _sec = vdso.monotonic_sec.load(Ordering::Relaxed);
     let seq2 = vdso.seq.load(Ordering::Acquire);
-    assert!(
-        seq1 == seq2 && seq1 % 2 == 0,
-        "Seqlock inconsistency detected for time fields: seq1={} seq2={}",
-        seq1,
-        seq2
-    );
+    if !(seq1 == seq2 && seq1 % 2 == 0) {
+        return Err("Seqlock inconsistency detected for time fields");
+    }
 
     // Test PID/CPU fields with pid_cpu_seq seqlock
     let seq1 = vdso.pid_cpu_seq.load(Ordering::Acquire);
     let _pid = vdso.pid.load(Ordering::Relaxed);
     let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    assert!(
-        seq1 == seq2 && seq1 % 2 == 0,
-        "Seqlock inconsistency detected for PID/CPU fields: seq1={} seq2={}",
-        seq1,
-        seq2
-    );
+    if !(seq1 == seq2 && seq1 % 2 == 0) {
+        return Err("Seqlock inconsistency detected for PID/CPU fields");
+    }
 
     // Test that odd seq would be rejected (by checking initial state is even)
     let seq = vdso.seq.load(Ordering::Acquire);
-    assert!(seq % 2 == 0, "Initial seq should be even (consistent)");
+    if seq % 2 != 0 {
+        return Err("Initial seq should be even (consistent)");
+    }
 
     let seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    assert!(
-        seq % 2 == 0,
-        "Initial pid_cpu_seq should be even (consistent)"
-    );
+    if seq % 2 != 0 {
+        return Err("Initial pid_cpu_seq should be even (consistent)");
+    }
 
     Ok(())
 }

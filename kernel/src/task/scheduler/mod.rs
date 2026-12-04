@@ -315,6 +315,7 @@ impl PerCpuScheduler {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub fn pick_next(&mut self) -> Option<Box<Thread>> {
         let current_cpu = core::cmp::min(crate::smp::get_cpu_id(), MAX_CPUS - 1);
 
@@ -538,6 +539,7 @@ impl PerCpuScheduler {
 
     /// Periodic load balancing: redistribute threads from overloaded CPUs to
     /// underloaded ones. Called from the timer tick every 10 ticks.
+    #[cfg(target_arch = "x86_64")]
     pub fn load_balance() {
         let current_cpu = core::cmp::min(crate::smp::get_cpu_id(), MAX_CPUS - 1);
         // Count runnable threads per CPU

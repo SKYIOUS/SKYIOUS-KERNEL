@@ -1053,14 +1053,28 @@ impl Process {
 
         // Parse ELF to get PHDR address for AT_PHDR auxv.
         // For a static ELF, program headers live within the first PT_LOAD segment.
-        // AT_PHDR = entry_point + file_offset_of_phdrs (standard ELF layout).
+        // AT_PHDR = first_PT_LOAD.p_vaddr + (e_phoff - first_PT_LOAD.p_offset)
         let mut phdr_addr = 0u64;
         let mut phdr_count = 0u64;
         let mut phdr_entry_size = 0u64;
         if let Ok(elf) = ElfFile::new(elf_data) {
             phdr_count = elf.header.pt2.ph_count() as u64;
             phdr_entry_size = elf.header.pt2.ph_entry_size() as u64;
-            phdr_addr = elf_entry.wrapping_add(elf.header.pt2.ph_offset());
+            let phoff = elf.header.pt2.ph_offset();
+            // Find first PT_LOAD segment to compute PHDR virtual address
+            for ph in elf.program_iter() {
+                if let Ok(xmas_elf::program::Type::Load) = ph.get_type() {
+                    let ph_vaddr = ph.virtual_addr();
+                    let ph_offset = ph.offset();
+                    if phoff >= ph_offset {
+                        phdr_addr = ph_vaddr + (phoff - ph_offset);
+                    } else {
+                        // PHDR before first PT_LOAD (unusual), fall back to entry-based
+                        phdr_addr = elf_entry.wrapping_add(phoff);
+                    }
+                    break;
+                }
+            }
         }
 
         // Helper: write a u64 to the user stack and advance RSP.
@@ -1171,7 +1185,7 @@ impl Process {
         push_u64(16, &mut rsp)?; // type
                                  // AT_FLAGS
         push_u64(0, &mut rsp)?; // value
-        push_u64(3, &mut rsp)?; // type
+        push_u64(8, &mut rsp)?; // type = AT_FLAGS (8)
                                 // AT_ENTRY
         push_u64(elf_entry, &mut rsp)?; // value
         push_u64(9, &mut rsp)?; // type
@@ -1188,11 +1202,11 @@ impl Process {
         push_u64(33, &mut rsp)?; // type = AT_SYSINFO_EHDR
                                  // AT_PHNUM / AT_PHENT / AT_PHDR
         push_u64(phdr_count, &mut rsp)?; // value
-        push_u64(5, &mut rsp)?; // type = AT_PHNUM
+        push_u64(5, &mut rsp)?; // type = AT_PHNUM (5)
         push_u64(phdr_entry_size, &mut rsp)?; // value
-        push_u64(4, &mut rsp)?; // type = AT_PHENT
+        push_u64(4, &mut rsp)?; // type = AT_PHENT (4)
         push_u64(phdr_addr, &mut rsp)?; // value
-        push_u64(33, &mut rsp)?; // type = AT_PHDR
+        push_u64(3, &mut rsp)?; // type = AT_PHDR (3)
 
         // ── argc ──
         push_u64(argv.len() as u64, &mut rsp)?;

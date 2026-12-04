@@ -154,7 +154,7 @@ This validation ensures that a saved pointer to the original CPU's page is never
 | Threshold | False Positive Rate | Detection Speed | Decision |
 |-----------|---------------------|-----------------|----------|
 | 1ms (current warning threshold) | Low | 1s | ⚠️ Start conservative |
-| **100ns (target for production)** | Medium | 10ms | ✅ Goal; labeled as target, not measured result |
+| **100ns (active threshold)** | Medium | 10ms | ✅ Active threshold (per vdso-design.md "target for production") |
 | 1μs | High | 10ms | ❌ Too noisy |
 
 ---

@@ -1149,7 +1149,16 @@ pub fn sys_getpid() -> u64 {
 
 pub fn sys_getcpu(cpu: *mut u32, node: *mut u32) -> u64 {
     use crate::syscalls::user_access;
-    let cpu_id = crate::smp::get_cpu_id() as u32;
+    let cpu_id = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::smp::get_cpu_id() as u32
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0u32
+        }
+    };
 
     // Fast path: read from per-CPU cached CPU ID (lock-free, updated at context switch)
     let cpu_val = {
@@ -1433,9 +1442,12 @@ pub fn sys_execve(
 
     // Refresh PID publication during exec before entering userspace:
     // update both CURRENT_PID and the vDSO PID to reflect the replacement process
-    let cpu_idx = crate::smp::get_cpu_id();
-    crate::syscalls::process_lifecycle::CURRENT_PID[cpu_idx]
-        .store(process_arc.id, Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let cpu_idx = crate::smp::get_cpu_id();
+        crate::syscalls::process_lifecycle::CURRENT_PID[cpu_idx]
+            .store(process_arc.id, Ordering::Release);
+    }
 
     // Update vDSO with new process info (cgroup, namespace, capabilities)
     #[cfg(target_arch = "x86_64")]

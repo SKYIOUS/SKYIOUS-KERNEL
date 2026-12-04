@@ -41,6 +41,7 @@ pub fn wake_pipe(key: u64) {
 }
 
 /// Broadcast a reschedule IPI to all other CPUs.
+#[cfg(target_arch = "x86_64")]
 pub fn broadcast_reschedule_ipi() {
     crate::smp::smp_broadcast_func(2, 0); // IpiKind::Reschedule = 2
 }

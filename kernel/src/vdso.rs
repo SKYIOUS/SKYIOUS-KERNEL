@@ -333,17 +333,22 @@ pub fn vdso_apply_kernel_flag(flag: u64) {
 /// Finalize vDSO flags: mark init done, drain pending flags, and apply combined flags.
 /// Called at the end of init_vdso(). Separates flag protocol from page allocation.
 fn finalize_vdso_flags(cpu0_flags: u64) {
-    // Mark init as done FIRST (Release), then atomically drain pending flags (Acquire).
-    // This closes the race: any concurrent vdso_accumulate_preinit_flag after the store
-    // will apply directly to pages via vdso_apply_kernel_flag, not accumulate.
-    VDSO_INIT_DONE.store(true, Ordering::Release);
-    // swap(0, Acquire) pairs with the Release store above and with fetch_or(Release) in
-    // vdso_accumulate_preinit_flag, ensuring we see all pre-init flags and none post-init.
-    let final_flags = cpu0_flags | PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
-
-    // Apply combined flags to all CPU pages (single-threaded, no race).
-    if final_flags != 0 {
-        vdso_apply_kernel_flag(final_flags);
+    // Atomically transition INIT_DONE from false->true and drain pending flags.
+    // Uses compare_exchange to avoid race where a concurrent
+    // vdso_accumulate_preinit_flag could accumulate after store but before swap.
+    match VDSO_INIT_DONE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            // We won the init transition. Drain pending flags atomically.
+            let final_flags = cpu0_flags | PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
+            if final_flags != 0 {
+                vdso_apply_kernel_flag(final_flags);
+            }
+        }
+        Err(_) => {
+            // Another thread already initialized. Just apply our flags directly.
+            // Note: this shouldn't happen in single-threaded init, but handles the race.
+            vdso_apply_kernel_flag(cpu0_flags);
+        }
     }
 }
 
@@ -562,25 +567,23 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
     let tsc_base = vdso.tsc_base.load(Ordering::Acquire);
     let tsc_base_origin = vdso.tsc_base_origin.load(Ordering::Acquire);
 
-    // Read current TSC
+    // Read TSC once for all clock_id branches that need it
     let (lo, hi) = read_tsc();
     let tsc_now = ((hi as u64) << 32) | lo as u64;
 
-    // Calculate elapsed TSC cycles
-    let elapsed = tsc_now.wrapping_sub(tsc_base);
-
     if clock_id == 1 {
-        // CLOCK_MONOTONIC
-        // Monotonic: TSC-based time directly
+        // CLOCK_MONOTONIC: TSC-based time directly
+        let elapsed = tsc_now.wrapping_sub(tsc_base);
         let ns = ((elapsed as u128 * tsc_mult as u128) >> tsc_shift) as u64;
         let sec = ns / 1_000_000_000;
         let nsec = (ns % 1_000_000_000) as u32;
         (sec, nsec)
     } else if clock_id == 0 || clock_id == 5 {
         // CLOCK_REALTIME and CLOCK_REALTIME_COARSE use the same RTC sample.
+        // cached_rtc_sample() returns (rt_sec, rt_nsec, sampled_tsc) where sampled_tsc
+        // is the TSC at the moment the RTC was read. Read current TSC to compute
+        // elapsed time since the RTC sample was taken.
         let (rt_sec, rt_nsec, sampled_tsc) = cached_rtc_sample();
-        let (lo, hi) = read_tsc();
-        let tsc_now = ((hi as u64) << 32) | lo as u64;
         // Clamp negative delta (reader TSC behind writer TSC)
         let elapsed = if tsc_now >= sampled_tsc {
             tsc_now.wrapping_sub(sampled_tsc)
@@ -899,8 +902,9 @@ pub fn vdso_sync_tsc_across_cpus() {
 
     // Wait for acknowledgments (with timeout)
     const MAX_WAIT_LOOPS: u32 = 1_000_000;
+    let mut ack_count = 0;
     for _ in 0..MAX_WAIT_LOOPS {
-        let mut ack_count = 0;
+        ack_count = 0;
         for cpu_id in &online_cpus {
             let ptr = VDSO_PAGES[*cpu_id].load(Ordering::Acquire);
             if !ptr.is_null() {
@@ -917,6 +921,15 @@ pub fn vdso_sync_tsc_across_cpus() {
             break;
         }
         core::hint::spin_loop();
+    }
+
+    // Timeout handling: if we exit the loop without all acks, log warning
+    if ack_count < expected_acks {
+        crate::serial_write("[TSC SYNC] WARNING: Timeout waiting for TSC sync acks! Got ");
+        crate::serial_write_hex(ack_count as u64);
+        crate::serial_write("/");
+        crate::serial_write_hex(expected_acks as u64);
+        crate::serial_write(" acks\n");
     }
 }
 
@@ -986,7 +999,7 @@ pub fn vdso_check_tsc_drift() {
     let tsc_diff = max_tsc.wrapping_sub(min_tsc);
     let drift_ns = (tsc_diff as u128 * 1_000_000_000u128 / tsc_freq as u128) as u64;
 
-    const DRIFT_THRESHOLD_NS: u64 = 100; // 100ns target for best-in-class
+    const DRIFT_THRESHOLD_NS: u64 = 100; // 100ns threshold (active; per vdso-design.md "target for production")
 
     if drift_ns > DRIFT_THRESHOLD_NS {
         crate::serial_write("[TSC DRIFT] WARNING: TSC drift detected!\n");

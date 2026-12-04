@@ -178,7 +178,7 @@ pub unsafe fn init_devices() {
     <crate::arch::CurrentArch as crate::arch::Arch>::init_hal_timer();
     #[cfg(feature = "self_test")]
     crate::tests::run_all();
-    #[cfg(feature = "smp")]
+    #[cfg(all(feature = "smp", target_arch = "x86_64"))]
     crate::smp::init();
 
     crate::drivers::ps2::init();

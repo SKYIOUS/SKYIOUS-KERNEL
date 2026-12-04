@@ -29,6 +29,7 @@ pub async fn network_poll_task() {
 /// Kernel thread that updates the cached RTC time once per second.
 /// Runs in process context (not IRQ) to allow CMOS I/O.
 /// TSC sync and drift check are now handled in the timer interrupt handler (CPU 0, every tick).
+#[cfg(target_arch = "x86_64")]
 pub extern "C" fn rtc_cache_update_task() -> ! {
     loop {
         crate::vdso::vdso_update_cached_rtc();

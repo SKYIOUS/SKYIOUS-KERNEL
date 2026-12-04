@@ -10,6 +10,7 @@ use x86_64::structures::idt::InterruptStackFrame;
 use super::diag::{diag_first_tick, diag_mouse_state, diag_thread_dump, soft_lockup_check};
 use super::TICKS;
 
+#[cfg(target_arch = "x86_64")]
 pub(super) extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
     let ticks = TICKS.fetch_add(1, Ordering::Release) + 1;
 

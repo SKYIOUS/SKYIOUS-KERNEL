@@ -200,7 +200,7 @@ pub mod emulation;
 pub mod drivers {
     pub use vahi_drivers::*;
 }
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 mod gdt;
 pub mod gui;
 pub mod hal;
@@ -242,7 +242,7 @@ pub mod net {
 // ponytail: F2.2 — object/types surface; see ADR-029-syscall-module-lint-hygiene.md
 #[allow(dead_code)]
 pub mod objects;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 mod pci;
 pub mod pty;
 // ponytail: F2.2 — security/namespace/capability surface unwired; see ADR-029-syscall-module-lint-hygiene.md

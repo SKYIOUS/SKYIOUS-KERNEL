@@ -48,6 +48,9 @@ default-members = [
 version = "0.3.0"
 edition = "2021"
 
+[lints.workspace]
+rust = { unexpected_cfgs = "allow" }
+
 [workspace.dependencies]
 # Property-based testing (host-side only)
 proptest = "1.12"
@@ -104,3 +107,4 @@ rustflags = ["-Z", "stack-protector=strong"]
 
 [patch.crates-io]
 bootloader = { path = "builder/vendor/bootloader" }
+# scopeguard patch removed - not needed (was a stale comment)
