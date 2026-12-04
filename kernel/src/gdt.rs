@@ -81,6 +81,7 @@ const MAX_CPUS: usize = 8;
 // scheduler's per-CPU queues.
 static mut LOADED_TSS: [*mut TaskStateSegment; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
 
+#[cfg(target_arch = "x86_64")]
 fn current_cpu_idx() -> usize {
     core::cmp::min(crate::smp::get_cpu_id(), MAX_CPUS - 1)
 }

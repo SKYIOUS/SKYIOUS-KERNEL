@@ -48,6 +48,9 @@ default-members = [
 version = "0.3.0"
 edition = "2021"
 
+[workspace.lints]
+rust = { unexpected_cfgs = "allow" }
+
 [workspace.dependencies]
 # Property-based testing (host-side only)
 proptest = "1.12"
