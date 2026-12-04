@@ -352,6 +352,16 @@ fn finalize_vdso_flags(cpu0_flags: u64) {
     }
 }
 
+/// Drain any pending flags and apply them to all CPU pages.
+/// Can be called after init_vdso() to apply flags accumulated after init (e.g., from PCI enumeration).
+#[cfg(target_arch = "x86_64")]
+pub fn vdso_apply_pending_flags() {
+    let pending = PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
+    if pending != 0 {
+        vdso_apply_kernel_flag(pending);
+    }
+}
+
 /// Map all vDSO pages into a process's address space.
 ///
 /// Call this when creating a new process/isolate.

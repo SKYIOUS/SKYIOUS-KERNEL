@@ -183,6 +183,9 @@ pub unsafe fn init_devices() {
 
     crate::drivers::ps2::init();
     crate::pci::enumerate_pci();
+    // Apply any PCI capability flags accumulated during PCI enumeration
+    #[cfg(target_arch = "x86_64")]
+    crate::vdso::vdso_apply_pending_flags();
     crate::iommu::init();
     #[cfg(feature = "iommu")]
     crate::iommu::register_vahi_arch_iommu();
