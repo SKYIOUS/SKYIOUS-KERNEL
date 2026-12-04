@@ -1523,8 +1523,11 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
 /// This tests the PENDING_VDSO_FLAGS path.
 #[cfg(feature = "self_test")]
 pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
+    use crate::tests::vdso_tests::vdso_test_support::{
+        apply_flags_to_all_pages, clear_flag_from_all_pages, finalize_vdso_flags_for_test,
+        reset_vdso_init_state, verify_flag_on_all_pages,
+    };
     use crate::vdso::vdso_accumulate_preinit_flag;
-    use crate::tests::vdso_tests::vdso_test_support::{reset_vdso_init_state, finalize_vdso_flags_for_test, apply_flags_to_all_pages, verify_flag_on_all_pages, clear_flag_from_all_pages};
 
     // Reset test state (only safe in single-threaded test context)
     reset_vdso_init_state();
@@ -1538,7 +1541,7 @@ pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
     // Verify flag was accumulated in PENDING_VDSO_FLAGS
     // (We can't directly access PENDING_VDSO_FLAGS anymore, but we can verify
     // by checking it gets applied correctly after finalize)
-    
+
     // Now simulate init_vdso() completing:
     // 1. Read accumulated flags (atomically drain with swap)
     // 2. Mark init done
@@ -1656,7 +1659,10 @@ pub fn register() {
 
     // Pre-init flag accumulation test
     #[cfg(feature = "self_test")]
-    register("vdso:preinit_flag_accum", test_vdso_preinit_flag_accumulation);
+    register(
+        "vdso:preinit_flag_accum",
+        test_vdso_preinit_flag_accumulation,
+    );
 
     // COARSE clock selftests (P1)
     register(
@@ -1689,8 +1695,11 @@ pub fn register() {
 // Test helper functions for vDSO flag protocol (self_test only)
 #[cfg(feature = "self_test")]
 mod vdso_test_support {
-    use crate::vdso::{vdso_test_pending_flags_store, vdso_test_pending_flags_swap, vdso_test_init_done_store, VDSO_PAGES};
     use crate::task::scheduler::MAX_CPUS;
+    use crate::vdso::{
+        vdso_test_init_done_store, vdso_test_pending_flags_store, vdso_test_pending_flags_swap,
+        VDSO_PAGES,
+    };
     use core::sync::atomic::Ordering;
 
     /// Reset vDSO initialization state for testing.
