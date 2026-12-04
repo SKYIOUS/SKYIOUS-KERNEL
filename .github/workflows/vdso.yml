@@ -286,7 +286,7 @@ jobs:
               --timeout 540 \
               --log qemu_tcg_test.log
           fi
-        continue-on-error: true
+        # continue-on-error: true removed - we want failures to be visible
 
       - name: Upload nightly test logs
         uses: actions/upload-artifact@v4

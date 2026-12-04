@@ -1125,9 +1125,10 @@ pub fn sys_getpid() -> u64 {
             return pid;
         }
     }
-    // Fallback: vDSO seqlock path
+    // Fallback: vDSO seqlock path with CPU migration validation
     #[cfg(target_arch = "x86_64")]
     {
+        let expected_cpu = crate::smp::get_cpu_id();
         let vdso_ptr = crate::vdso_page();
         if !vdso_ptr.is_null() {
             // SAFETY: vdso_page returns valid pointer if not null
@@ -1136,7 +1137,9 @@ pub fn sys_getpid() -> u64 {
             loop {
                 let pid = vdso.pid.load(Ordering::Relaxed);
                 let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-                if seq == seq2 && seq % 2 == 0 {
+                // Validate CPU migration: check that the vDSO page's cpu_id matches expected
+                let vdso_cpu = vdso.cpu_id.load(Ordering::Relaxed);
+                if seq == seq2 && seq % 2 == 0 && vdso_cpu == expected_cpu as u32 {
                     return pid;
                 }
                 seq = seq2;
@@ -1169,7 +1172,7 @@ pub fn sys_getcpu(cpu: *mut u32, node: *mut u32) -> u64 {
             if cached_cpu != 0 {
                 cached_cpu
             } else {
-                // Fallback: vDSO seqlock path
+                // Fallback: vDSO seqlock path with CPU migration validation
                 let vdso_ptr = crate::vdso_page();
                 if !vdso_ptr.is_null() {
                     // SAFETY: vdso_page returns valid pointer if not null
@@ -1178,7 +1181,8 @@ pub fn sys_getcpu(cpu: *mut u32, node: *mut u32) -> u64 {
                     loop {
                         let cpu = vdso.cpu_id.load(Ordering::Relaxed);
                         let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-                        if seq == seq2 && seq % 2 == 0 {
+                        // Validate CPU migration: check that the vDSO page's cpu_id matches expected
+                        if seq == seq2 && seq % 2 == 0 && cpu == crate::smp::get_cpu_id() as u32 {
                             break cpu;
                         }
                         seq = seq2;

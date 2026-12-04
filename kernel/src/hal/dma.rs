@@ -114,17 +114,21 @@ impl Drop for PooledDma {
             return;
         }
         // Return to pool (raw pointer lives in the static pool)
-        if let Some(mut pool) = DMA_POOL.try_lock() {
-            pool.buckets[self.bucket_idx].1.push_back(DmaBuf {
-                phys_addr: self.phys_addr,
-                virt_addr: self.virt_addr,
-                size: self.size,
-                order: size_to_order(self.size),
-            });
+        match DMA_POOL.try_lock() {
+            Some(mut pool) => {
+                pool.buckets[self.bucket_idx].1.push_back(DmaBuf {
+                    phys_addr: self.phys_addr,
+                    virt_addr: self.virt_addr,
+                    size: self.size,
+                    order: size_to_order(self.size),
+                });
+            }
+            None => {
+                // If try_lock fails (IRQ context), leak is acceptable: pool is
+                // bounded, buffer came from the pool (not buddy), and the pool
+                // will refill on next successful lock.
+            }
         }
-        // If try_lock fails (IRQ context), leak is acceptable: pool is
-        // bounded, buffer came from the pool (not buddy), and the pool
-        // will refill on next successful lock.
     }
 }
 
