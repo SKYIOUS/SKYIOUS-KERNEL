@@ -1133,16 +1133,11 @@ pub fn sys_getpid() -> u64 {
         if !vdso_ptr.is_null() {
             // SAFETY: vdso_page returns valid pointer if not null
             let vdso = unsafe { &*vdso_ptr };
-            let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            loop {
-                let pid = vdso.pid.load(Ordering::Relaxed);
-                let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-                // Validate CPU migration: check that the vDSO page's cpu_id matches expected
-                let vdso_cpu = vdso.cpu_id.load(Ordering::Relaxed);
-                if seq == seq2 && seq % 2 == 0 && vdso_cpu == expected_cpu as u32 {
+            // Use seqlock helper to read pid and cpu_id atomically
+            if let Some((pid, vdso_cpu)) = crate::vdso::seqlock_read_pid_cpu_pair(vdso) {
+                if vdso_cpu == expected_cpu as u32 {
                     return pid;
                 }
-                seq = seq2;
             }
         }
     }
@@ -1177,15 +1172,15 @@ pub fn sys_getcpu(cpu: *mut u32, node: *mut u32) -> u64 {
                 if !vdso_ptr.is_null() {
                     // SAFETY: vdso_page returns valid pointer if not null
                     let vdso = unsafe { &*vdso_ptr };
-                    let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-                    loop {
-                        let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-                        let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-                        // Validate CPU migration: check that the vDSO page's cpu_id matches expected
-                        if seq == seq2 && seq % 2 == 0 && cpu == crate::smp::get_cpu_id() as u32 {
-                            break cpu;
+                    // Use seqlock helper to read pid and cpu_id atomically
+                    if let Some((_pid, cpu)) = crate::vdso::seqlock_read_pid_cpu_pair(vdso) {
+                        if cpu == crate::smp::get_cpu_id() as u32 {
+                            cpu
+                        } else {
+                            cpu_id
                         }
-                        seq = seq2;
+                    } else {
+                        cpu_id
                     }
                 } else {
                     cpu_id

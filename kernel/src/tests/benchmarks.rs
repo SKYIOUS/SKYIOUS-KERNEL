@@ -8,6 +8,7 @@
 
 use crate::hal::timer::{current_time_us, current_timer};
 use crate::selftest;
+use crate::vdso::{seqlock_read_time, seqlock_read_pid_cpu};
 use x86_64::structures::paging::{Mapper, Page, Size4KiB};
 
 // ---------------------------------------------------------------------------
@@ -462,20 +463,12 @@ fn stress_vdso_concurrent_reads() -> Result<(), &'static str> {
         let vdso = unsafe { &*vdso_ptr };
 
         // Read monotonic time with seqlock
-        let mut seq = vdso.seq.load(Ordering::Acquire);
-        let (_sec, nsec) = loop {
-            if seq & 1 != 0 {
-                seq = vdso.seq.load(Ordering::Acquire);
-                continue;
-            }
-            let sec = vdso.monotonic_sec.load(Ordering::Relaxed);
-            let nsec = vdso.monotonic_nsec.load(Ordering::Relaxed);
-            let seq2 = vdso.seq.load(Ordering::Acquire);
-            if seq == seq2 && (seq & 1) == 0 {
-                break (sec, nsec);
-            }
-            seq = seq2;
-        };
+        let (_sec, nsec) = seqlock_read_time(vdso, || {
+            (
+                vdso.monotonic_sec.load(Ordering::Relaxed),
+                vdso.monotonic_nsec.load(Ordering::Relaxed),
+            )
+        }).expect("seqlock read failed");
 
         // Validate nsec range
         if nsec >= 1_000_000_000 {
@@ -531,16 +524,12 @@ fn stress_vdso_pid_cpu_reads() -> Result<(), &'static str> {
         }
         let vdso = unsafe { &*vdso_ptr };
 
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let (pid, cpu) = loop {
-            let pid = vdso.pid.load(Ordering::Relaxed);
-            let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && (seq & 1) == 0 {
-                break (pid, cpu);
-            }
-            seq = seq2;
-        };
+        let (pid, cpu) = seqlock_read_pid_cpu(vdso, || {
+            (
+                vdso.pid.load(Ordering::Relaxed),
+                vdso.cpu_id.load(Ordering::Relaxed),
+            )
+        }).expect("seqlock read failed");
 
         if pid == 0 || cpu as usize >= crate::task::scheduler::MAX_CPUS {
             return Err("invalid PID/CPU read");

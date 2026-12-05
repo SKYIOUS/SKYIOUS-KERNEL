@@ -57,6 +57,7 @@ ash = []
 gpu = []
 hypervisor = []
 iommu = []
+strict_drift = []
 
 [profile.dev]
 panic = "abort"

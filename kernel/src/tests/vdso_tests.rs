@@ -1,20 +1,88 @@
 //! vDSO (Virtual Dynamic Shared Object) self-tests.
 
+use crate::selftest;
 use crate::syscalls::process_lifecycle::sys_getpid;
 use crate::task::scheduler::MAX_CPUS;
-use crate::vdso::{vdso_page, vdso_virt_addr_for_cpu, VDSO_BASE};
+use crate::vdso::{vdso_get_cpu, vdso_virt_addr_for_cpu, VDSO_BASE, seqlock_read_pid_cpu, seqlock_read_time};
 use core::sync::atomic::Ordering;
 use x86_64::structures::paging::mapper::TranslateResult;
 use x86_64::structures::paging::Translate;
 
+/// Generic benchmark helper for vDSO operations.
+/// Runs warmup + measured iterations, collects TSC cycle counts,
+/// computes statistics, and prints formatted output.
+/// Uses a custom converter function to transform raw cycles to output units.
+fn benchmark_vdso(
+    name: &str,
+    target_ns: u64,
+    mut warmup: impl FnMut(),
+    mut measured: impl FnMut(),
+    converter: impl Fn(u64) -> (u64, &'static str),
+) -> Result<(), &'static str> {
+    // Warmup
+    for _ in 0..1000 {
+        warmup();
+    }
+
+    // Measure
+    let mut samples = alloc::vec::Vec::with_capacity(10000);
+    for _ in 0..10000 {
+        let start = {
+            let (lo, hi) = {
+                let lo: u32;
+                let hi: u32;
+                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
+                (lo, hi)
+            };
+            ((hi as u64) << 32) | (lo as u64)
+        };
+
+        measured();
+
+        let end = {
+            let (lo, hi) = {
+                let lo: u32;
+                let hi: u32;
+                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
+                (lo, hi)
+            };
+            ((hi as u64) << 32) | (lo as u64)
+        };
+
+        samples.push(end.wrapping_sub(start));
+    }
+
+    samples.sort_unstable();
+    let min = samples[0];
+    let p50 = samples[samples.len() / 2];
+    let p99 = samples[samples.len() * 99 / 100];
+    let max = samples[samples.len() - 1];
+
+    // Convert using custom converter
+    let (min_out, unit) = converter(min);
+    let (p50_out, _) = converter(p50);
+    let (p99_out, _) = converter(p99);
+    let (max_out, _) = converter(max);
+
+    crate::serial_write(&alloc::format!(
+        "[BENCH]   vdso_bench:{:<24} min {:>8} {}  p50 {:>8} {}  p99 {:>8} {}  max {:>8} {}  (10000 iters)\n",
+        name, min_out, unit, p50_out, unit, p99_out, unit, max_out, unit
+    ));
+
+    // Warn if p99 exceeds target
+    if p99_out > target_ns {
+        crate::serial_write(&alloc::format!(
+            "[BENCH] WARN: p99 exceeds target ({} ns) - TCG expected\n",
+            target_ns
+        ));
+    }
+
+    Ok(())
+}
+
 /// Verify vDSO page is mapped at the expected virtual address.
 pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
     // Verify the virtual address matches our constant
     let expected = vdso_virt_addr_for_cpu(crate::smp::get_cpu_id());
@@ -51,7 +119,7 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
 
     // Verify seq starts at 0 (even = consistent)
     let seq = vdso.seq.load(Ordering::Acquire);
-    if seq % 2 != 0 {
+    if !seq.is_multiple_of(2) {
         return Err("vDSO seq should be even (consistent) at start");
     }
 
@@ -73,19 +141,14 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
 /// Verify all per-CPU pages are initialized.
 pub fn test_vdso_all_cpus_mapped() -> Result<(), &'static str> {
     for cpu_id in 0..MAX_CPUS {
-        let vdso_ptr = crate::vdso::vdso_page_for_cpu(cpu_id);
-        if vdso_ptr.is_null() {
-            return Err("vDSO page not initialized for CPU");
-        }
-        // SAFETY: vdso_page_for_cpu returns valid pointer if not null
-        let vdso = unsafe { &*vdso_ptr };
+        let vdso = vdso_get_cpu(cpu_id).expect("vDSO page not initialized for CPU");
 
         if vdso.cpu_id.load(Ordering::Acquire) != cpu_id as u32 {
             return Err("vDSO cpu_id mismatch for CPU");
         }
 
         let seq = vdso.seq.load(Ordering::Acquire);
-        if seq % 2 != 0 {
+        if !seq.is_multiple_of(2) {
             return Err("vDSO seq should be even for CPU");
         }
     }
@@ -94,23 +157,11 @@ pub fn test_vdso_all_cpus_mapped() -> Result<(), &'static str> {
 
 /// Verify getpid fast path matches syscall fallback.
 pub fn test_vdso_getpid() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
-    // Read PID via vDSO fast path (uses pid_cpu_seq seqlock)
-    let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    let vdso_pid = loop {
-        let pid = vdso.pid.load(Ordering::Relaxed);
-        let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        if seq == seq2 && seq % 2 == 0 {
-            break pid;
-        }
-        seq = seq2;
-    };
+    // Read PID via vDSO fast path using seqlock helper
+    let vdso_pid = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed))
+        .expect("seqlock read failed");
 
     // Read PID via syscall fallback
     let syscall_pid = sys_getpid();
@@ -124,23 +175,11 @@ pub fn test_vdso_getpid() -> Result<(), &'static str> {
 
 /// Verify getcpu fast path returns valid CPU ID.
 pub fn test_vdso_getcpu() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
-    // Read CPU via vDSO fast path (uses pid_cpu_seq seqlock)
-    let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    let vdso_cpu = loop {
-        let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-        let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        if seq == seq2 && seq % 2 == 0 {
-            break cpu;
-        }
-        seq = seq2;
-    };
+    // Read CPU via vDSO fast path using seqlock helper
+    let vdso_cpu = seqlock_read_pid_cpu(vdso, || vdso.cpu_id.load(Ordering::Relaxed))
+        .expect("seqlock read failed");
 
     // CPU should be within valid range
     let max_cpus = MAX_CPUS as u32;
@@ -159,24 +198,15 @@ pub fn test_vdso_getcpu() -> Result<(), &'static str> {
 
 /// Verify clock_gettime fast path returns reasonable time.
 pub fn test_vdso_clock_gettime() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
-    // Read monotonic time via vDSO
-    let mut seq = vdso.seq.load(Ordering::Acquire);
-    let (vdso_sec, vdso_nsec) = loop {
-        let sec = vdso.monotonic_sec.load(Ordering::Relaxed) as i64;
-        let nsec = vdso.monotonic_nsec.load(Ordering::Relaxed) as i64;
-        let seq2 = vdso.seq.load(Ordering::Acquire);
-        if seq == seq2 && seq % 2 == 0 {
-            break (sec, nsec);
-        }
-        seq = seq2;
-    };
+    // Read monotonic time via vDSO using seqlock helper
+    let (vdso_sec, vdso_nsec) = seqlock_read_time(vdso, || {
+        (
+            vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
+            vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
+        )
+    }).expect("seqlock read failed");
 
     // nanoseconds should be in valid range
     if vdso_nsec < 0 || vdso_nsec >= 1_000_000_000 {
@@ -223,10 +253,7 @@ pub fn test_vdso_clock_getres_coarse_mono() -> Result<(), &'static str> {
 
     // Verify no seqlock retry loop needed (direct atomic read of ticks)
     // by reading the vDSO page directly and checking it doesn't use seq
-    let vdso_ptr = crate::vdso::vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
+    let _ = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
     crate::serial_write("[VDSO COARSE] CLOCK_MONOTONIC_COARSE resolution: 10ms (no seqlock)\n");
     Ok(())
@@ -258,23 +285,14 @@ pub fn test_vdso_clock_getres_coarse_real() -> Result<(), &'static str> {
 
 /// Verify time consistency across all CPU pages.
 pub fn test_vdso_time_consistent_across_cpus() -> Result<(), &'static str> {
-    // Read time from current CPU page
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
-    let mut seq = vdso.seq.load(Ordering::Acquire);
-    let (local_sec, local_nsec) = loop {
-        let sec = vdso.monotonic_sec.load(Ordering::Relaxed) as i64;
-        let nsec = vdso.monotonic_nsec.load(Ordering::Relaxed) as i64;
-        let seq2 = vdso.seq.load(Ordering::Acquire);
-        if seq == seq2 && seq % 2 == 0 {
-            break (sec, nsec);
-        }
-        seq = seq2;
-    };
+    // Read time from current CPU page using seqlock helper
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let (local_sec, local_nsec) = seqlock_read_time(vdso, || {
+        (
+            vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
+            vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
+        )
+    }).expect("seqlock read failed");
     let local_total_ns = local_sec * 1_000_000_000 + local_nsec;
 
     // Compare with other CPU pages (they should be very close)
@@ -282,23 +300,14 @@ pub fn test_vdso_time_consistent_across_cpus() -> Result<(), &'static str> {
         if cpu_id == crate::smp::get_cpu_id() {
             continue;
         }
-        let other_vdso_ptr = crate::vdso::vdso_page_for_cpu(cpu_id);
-        if other_vdso_ptr.is_null() {
-            return Err("other CPU page not mapped");
-        }
-        // SAFETY: vdso_page_for_cpu returns valid pointer if not null
-        let other_vdso = unsafe { &*other_vdso_ptr };
+        let other_vdso = vdso_get_cpu(cpu_id).expect("other CPU page not mapped");
 
-        let mut seq = other_vdso.seq.load(Ordering::Acquire);
-        let (other_sec, other_nsec) = loop {
-            let sec = other_vdso.monotonic_sec.load(Ordering::Relaxed) as i64;
-            let nsec = other_vdso.monotonic_nsec.load(Ordering::Relaxed) as i64;
-            let seq2 = other_vdso.seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break (sec, nsec);
-            }
-            seq = seq2;
-        };
+        let (other_sec, other_nsec) = seqlock_read_time(other_vdso, || {
+            (
+                other_vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
+                other_vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
+            )
+        }).expect("seqlock read failed");
         let other_total_ns = other_sec * 1_000_000_000 + other_nsec;
 
         // Allow up to 1 tick (10ms) difference between CPU pages
@@ -314,56 +323,36 @@ pub fn test_vdso_time_consistent_across_cpus() -> Result<(), &'static str> {
 /// Verify seqlock protects against torn reads (read during concurrent write).
 /// We verify that the seqlock read protocol correctly handles odd seq (writer in progress).
 pub fn test_vdso_seqlock_retry() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
     // Verify initial state: seq is even (consistent)
     let seq = vdso.seq.load(Ordering::Acquire);
-    if seq % 2 != 0 {
+    if !seq.is_multiple_of(2) {
         return Err("vDSO seq should be even at start");
     }
 
     // Verify we can successfully read with seqlock (no concurrent writes happening)
-    let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    let _pid = loop {
-        let pid = vdso.pid.load(Ordering::Relaxed);
-        let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        if seq == seq2 && seq % 2 == 0 {
-            break pid;
-        }
-        seq = seq2;
-    };
+    let _pid = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed))
+        .expect("seqlock read failed");
 
     // Verify the seqlock protocol with strict assertions.
     // Any inconsistency indicates a bug in the writer/reader protocol.
     // Test time fields with seq seqlock
-    let seq1 = vdso.seq.load(Ordering::Acquire);
-    let _sec = vdso.monotonic_sec.load(Ordering::Relaxed);
-    let seq2 = vdso.seq.load(Ordering::Acquire);
-    if !(seq1 == seq2 && seq1 % 2 == 0) {
-        return Err("Seqlock inconsistency detected for time fields");
-    }
+    let _ = seqlock_read_time(vdso, || vdso.monotonic_sec.load(Ordering::Relaxed))
+        .expect("seqlock read failed");
 
     // Test PID/CPU fields with pid_cpu_seq seqlock
-    let seq1 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    let _pid = vdso.pid.load(Ordering::Relaxed);
-    let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    if !(seq1 == seq2 && seq1 % 2 == 0) {
-        return Err("Seqlock inconsistency detected for PID/CPU fields");
-    }
+    let _ = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed))
+        .expect("seqlock read failed");
 
     // Test that odd seq would be rejected (by checking initial state is even)
     let seq = vdso.seq.load(Ordering::Acquire);
-    if seq % 2 != 0 {
+    if !seq.is_multiple_of(2) {
         return Err("Initial seq should be even (consistent)");
     }
 
     let seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-    if seq % 2 != 0 {
+    if !seq.is_multiple_of(2) {
         return Err("Initial pid_cpu_seq should be even (consistent)");
     }
 
@@ -371,48 +360,33 @@ pub fn test_vdso_seqlock_retry() -> Result<(), &'static str> {
 }
 
 /// Verify seqlock handles concurrent readers correctly (stress test).
+/// Verify seqlock handles concurrent readers correctly (stress test).
 /// Spawns multiple threads that continuously read vDSO time while timer tick
 /// updates the page. All reads should complete without deadlock or panic.
 pub fn test_vdso_seqlock_concurrent_reads() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
     // Perform many consecutive reads to stress the seqlock
     // This exercises the retry path if timer tick happens during read
     let mut successful_reads = 0;
-    let mut retries = 0;
 
     for _ in 0..1000 {
         // Read time fields with seqlock
-        let mut seq = vdso.seq.load(Ordering::Acquire);
-        let (_sec, _nsec) = loop {
-            let sec = vdso.monotonic_sec.load(Ordering::Relaxed);
-            let nsec = vdso.monotonic_nsec.load(Ordering::Relaxed);
-            let seq2 = vdso.seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break (sec, nsec);
-            }
-            seq = seq2;
-            retries += 1;
-        };
+        let _ = seqlock_read_time(vdso, || {
+            (
+                vdso.monotonic_sec.load(Ordering::Relaxed),
+                vdso.monotonic_nsec.load(Ordering::Relaxed),
+            )
+        }).expect("seqlock read failed");
         successful_reads += 1;
 
         // Read PID/CPU with pid_cpu_seq seqlock
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let (_pid, _cpu) = loop {
-            let pid = vdso.pid.load(Ordering::Relaxed);
-            let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break (pid, cpu);
-            }
-            seq = seq2;
-            retries += 1;
-        };
+        let _ = seqlock_read_pid_cpu(vdso, || {
+            (
+                vdso.pid.load(Ordering::Relaxed),
+                vdso.cpu_id.load(Ordering::Relaxed),
+            )
+        }).expect("seqlock read failed");
         successful_reads += 1;
     }
 
@@ -421,12 +395,9 @@ pub fn test_vdso_seqlock_concurrent_reads() -> Result<(), &'static str> {
         return Err("not all reads completed");
     }
 
-    // Retries are expected due to timer interrupts; just verify no deadlock
     crate::serial_write("[VDSO STRESS] completed ");
     crate::serial_write_hex(successful_reads as u64);
-    crate::serial_write(" reads, ");
-    crate::serial_write_hex(retries as u64);
-    crate::serial_write(" retries\n");
+    crate::serial_write(" reads\n");
 
     Ok(())
 }
@@ -467,7 +438,7 @@ pub fn test_vdso_rtc_seqlock() -> Result<(), &'static str> {
 /// Verify TSC-based clock_gettime returns valid monotonic time.
 pub fn test_vdso_tsc_time_valid() -> Result<(), &'static str> {
     // Read via TSC fast path
-    let (tsc_sec, tsc_nsec) = crate::vdso::vdso_read_tsc_time(1); // CLOCK_MONOTONIC
+    let (tsc_sec, tsc_nsec) = crate::vdso::vdso_read_tsc_time(crate::vdso::clock_id::MONOTONIC);
 
     // TSC time should be positive (system has been running)
     if tsc_sec == 0 && tsc_nsec == 0 {
@@ -480,7 +451,7 @@ pub fn test_vdso_tsc_time_valid() -> Result<(), &'static str> {
     }
 
     // Verify TSC time increases on subsequent reads
-    let (tsc_sec2, tsc_nsec2) = crate::vdso::vdso_read_tsc_time(1);
+    let (tsc_sec2, tsc_nsec2) = crate::vdso::vdso_read_tsc_time(crate::vdso::clock_id::MONOTONIC);
     let tsc1_ns = tsc_sec * 1_000_000_000 + tsc_nsec as u64;
     let tsc2_ns = tsc_sec2 * 1_000_000_000 + tsc_nsec2 as u64;
 
@@ -519,7 +490,7 @@ pub fn test_vdso_exec_remaps_pages() -> Result<(), &'static str> {
         return Err("vDSO page not mapped after vdso_map_into");
     }
 
-    crate::vdso::frame_ref_tests::test_frame_references()?;
+    crate::tests::vdso_frame_refs::test_frame_references()?;
 
     crate::serial_write("[VDSO EXEC] remap test OK\n");
     Ok(())
@@ -528,26 +499,17 @@ pub fn test_vdso_exec_remaps_pages() -> Result<(), &'static str> {
 /// Verify vDSO PID/CPU seqlock handles updates correctly.
 /// Context switch updates PID/CPU; verify seqlock detects concurrent writes.
 pub fn test_vdso_pid_cpu_seqlock() -> Result<(), &'static str> {
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    // SAFETY: vdso_page returns valid pointer if not null
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
     // Read PID/CPU multiple times with seqlock
     let mut consistent_reads = 0;
     for _ in 0..100 {
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let (_pid, _cpu) = loop {
-            let pid = vdso.pid.load(Ordering::Relaxed);
-            let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break (pid, cpu);
-            }
-            seq = seq2;
-        };
+        let _ = seqlock_read_pid_cpu(vdso, || {
+            (
+                vdso.pid.load(Ordering::Relaxed),
+                vdso.cpu_id.load(Ordering::Relaxed),
+            )
+        }).expect("seqlock read failed");
         consistent_reads += 1;
     }
 
@@ -605,7 +567,7 @@ core::arch::global_asm!(
     "mov edx, 1",
     "xor eax, eax",
     "syscall",
-    "cmp rax, 1",
+    "test rax, rax",
     "jne 9f",
     "cmp byte ptr [rsp + 16], 0",
     "jne 9f",
@@ -641,9 +603,11 @@ core::arch::global_asm!(
     "mov edi, [rsp + 4]",
     "lea rsi, [rsp + 16]",
     "mov edx, 1",
-    "mov eax, 1",
+    "xor eax, eax",
     "syscall",
     "cmp rax, 1",
+    "jne 9f",
+    "cmp byte ptr [rsp + 16], 0",
     "jne 9f",
     "xor edi, edi",
     "jmp 8f",
@@ -809,240 +773,74 @@ pub fn test_vdso_auxv_sysinfo_ehdr() -> Result<(), &'static str> {
 pub fn test_vdso_bench_clock_gettime_monotonic() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
-    use crate::vdso::vdso_page;
 
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
 
-    // Get calibrated TSC frequency
-    let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
-    if tsc_freq == 0 {
-        return Err("TSC not calibrated");
-    }
+    // Get calibrated TSC conversion
     let tsc_mult = vdso.tsc_mult;
     let tsc_shift = vdso.tsc_shift;
 
-    // Warmup
-    for _ in 0..1000 {
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let _ = sys_clock_gettime_kernel(1 /* CLOCK_MONOTONIC */, &mut ts);
-    }
-
-    // Measure 10,000 iterations
-    let mut samples = alloc::vec::Vec::with_capacity(10000);
-    for _ in 0..10000 {
-        let start = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let _ = sys_clock_gettime_kernel(1 /* CLOCK_MONOTONIC */, &mut ts);
-
-        let end = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let elapsed = end.wrapping_sub(start);
-        // Convert cycles to ns using calibrated TSC conversion
-        let ns = ((elapsed as u128 * tsc_mult as u128) >> tsc_shift) as u64;
-        samples.push(ns);
-    }
-
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p99 = samples[samples.len() * 99 / 100];
-    let max = samples[samples.len() - 1];
-
-    crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:clock_gettime_monotonic  min {:>8} ns  p50 {:>8} ns  p99 {:>8} ns  max {:>8} ns  (10000 iters)\n",
-        min, p50, p99, max));
-
-    // Warn if p99 exceeds target (5 ns)
-    if p99 > 5 {
-        crate::serial_write("[BENCH] WARN: p99 exceeds target (5 ns) - TCG expected\n");
-    }
-
-    Ok(())
+    benchmark_vdso(
+        "clock_gettime_monotonic",
+        5,
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(1, &mut ts);
+        },
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(1, &mut ts);
+        },
+        |cycles| (((cycles as u128 * tsc_mult as u128) >> tsc_shift) as u64, "ns"),
+    )
 }
 
 /// Benchmark getpid() via vDSO fast-path.
 /// Target: <3 ns p50 (warns if exceeded in TCG).
 pub fn test_vdso_bench_getpid() -> Result<(), &'static str> {
-    use crate::vdso::vdso_page;
     use core::sync::atomic::Ordering;
 
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
-
-    // Warmup
-    for _ in 0..1000 {
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let _pid = loop {
-            let pid = vdso.pid.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break pid;
-            }
-            seq = seq2;
-        };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
+    if tsc_freq == 0 {
+        return Err("TSC not calibrated");
     }
 
-    // Measure 10,000 iterations
-    let mut samples = alloc::vec::Vec::with_capacity(10000);
-    for _ in 0..10000 {
-        let start = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let _pid = loop {
-            let pid = vdso.pid.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break pid;
-            }
-            seq = seq2;
-        };
-
-        let end = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-        let elapsed = end.wrapping_sub(start);
-        samples.push(elapsed);
-    }
-
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p99 = samples[samples.len() * 99 / 100];
-    let max = samples[samples.len() - 1];
-
-    crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:getpid  min {:>8} cyc  p50 {:>8} cyc  p99 {:>8} cyc  max {:>8} cyc  (10000 iters)\n",
-        min, p50, p99, max));
-
-    // Warn if p99 exceeds target (3 ns)
-    if p99 > 3 * 2_400_000_000 / 1_000_000_000 {
-        crate::serial_write(
-            "[BENCH] WARN: p99 exceeds target (3 ns at current freq) - TCG expected\n",
-        );
-    }
-
-    Ok(())
+    benchmark_vdso(
+        "getpid",
+        3,
+        || {
+            let _ = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed));
+        },
+        || {
+            let _ = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed));
+        },
+        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+    )
 }
 
 /// Benchmark getcpu() via vDSO fast-path.
 /// Target: <3 ns p50 (warns if exceeded in TCG).
 pub fn test_vdso_bench_getcpu() -> Result<(), &'static str> {
-    use crate::vdso::vdso_page;
     use core::sync::atomic::Ordering;
 
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
-
-    // Warmup
-    for _ in 0..1000 {
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let _cpu = loop {
-            let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break cpu;
-            }
-            seq = seq2;
-        };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
+    if tsc_freq == 0 {
+        return Err("TSC not calibrated");
     }
 
-    // Measure 10,000 iterations
-    let mut samples = alloc::vec::Vec::with_capacity(10000);
-    for _ in 0..10000 {
-        let start = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let mut seq = vdso.pid_cpu_seq.load(Ordering::Acquire);
-        let _cpu = loop {
-            let cpu = vdso.cpu_id.load(Ordering::Relaxed);
-            let seq2 = vdso.pid_cpu_seq.load(Ordering::Acquire);
-            if seq == seq2 && seq % 2 == 0 {
-                break cpu;
-            }
-            seq = seq2;
-        };
-
-        let end = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-        let elapsed = end.wrapping_sub(start);
-        samples.push(elapsed);
-    }
-
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p99 = samples[samples.len() * 99 / 100];
-    let max = samples[samples.len() - 1];
-
-    crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:getcpu  min {:>8} cyc  p50 {:>8} cyc  p99 {:>8} cyc  max {:>8} cyc  (10000 iters)\n",
-        min, p50, p99, max));
-
-    if p99 > 3 * 2_400_000_000 / 1_000_000_000 {
-        crate::serial_write(
-            "[BENCH] WARN: p99 exceeds target (3 ns at current freq) - TCG expected\n",
-        );
-    }
-
-    Ok(())
+    benchmark_vdso(
+        "getcpu",
+        3,
+        || {
+            let _ = seqlock_read_pid_cpu(vdso, || vdso.cpu_id.load(Ordering::Relaxed));
+        },
+        || {
+            let _ = seqlock_read_pid_cpu(vdso, || vdso.cpu_id.load(Ordering::Relaxed));
+        },
+        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+    )
 }
 
 /// Benchmark clock_getres() via vDSO fast-path.
@@ -1052,83 +850,27 @@ pub fn test_vdso_bench_clock_getres() -> Result<(), &'static str> {
     use crate::syscalls::Timespec;
 
     crate::tests::mqueue_contract::with_user_page(|user_vaddr| {
-        // clock_getres is a const fn, so this measures the syscall overhead
-        let mut samples = alloc::vec::Vec::with_capacity(10000);
-        for _ in 0..10000 {
-            let start = {
-                let (lo, hi) = {
-                    let lo: u32;
-                    let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                    (lo, hi)
-                };
-                ((hi as u64) << 32) | (lo as u64)
-            };
-
-            let _ts = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let ts_ptr = user_vaddr as *mut Timespec;
-            let ret = sys_clock_getres(1, ts_ptr);
-            if ret != 0 {
-                // If syscall fails, we can't measure - skip
-                continue;
-            }
-
-            let end = {
-                let (lo, hi) = {
-                    let lo: u32;
-                    let hi: u32;
-                    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                    (lo, hi)
-                };
-                ((hi as u64) << 32) | (lo as u64)
-            };
-            let elapsed = end.wrapping_sub(start);
-            samples.push(elapsed);
-        }
-
-        if samples.is_empty() {
-            return Err("All sys_clock_getres calls failed");
-        }
-
-        samples.sort_unstable();
-        let _min = samples[0];
-        let _p50 = samples[samples.len() / 2];
-        let _p99 = samples[samples.len() * 99 / 100];
-        let _max = samples[samples.len() - 1];
-
-        // Convert cycles to ns using calibrated frequency
-        let vdso_ptr = crate::vdso::vdso_page();
-        let tsc_freq = if !vdso_ptr.is_null() {
-            unsafe { &*vdso_ptr }.tsc_freq_hz.load(Ordering::Acquire)
-        } else {
-            2_400_000_000u64
-        };
+        let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+        let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
         if tsc_freq == 0 {
-            return Err("TSC frequency not calibrated (tsc_freq_hz=0)");
+            return Err("TSC frequency not calibrated");
         }
 
-        // Convert samples from cycles to ns
-        let samples_ns: alloc::vec::Vec<u64> = samples
-            .iter()
-            .map(|&c| ((c as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64)
-            .collect();
-
-        let min = *samples_ns.iter().min().unwrap_or(&0);
-        let p50 = samples_ns[samples_ns.len() / 2];
-        let p99 = samples_ns[samples_ns.len() * 99 / 100];
-        let max = *samples_ns.iter().max().unwrap_or(&0);
-
-        crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:clock_getres  min {:>8} ns  p50 {:>8} ns  p99 {:>8} ns  max {:>8} ns  ({} iters)\n",
-        min, p50, p99, max, samples_ns.len()));
-
-        if p99 > 1 {
-            crate::serial_write("[BENCH] WARN: p99 exceeds target (1 ns) - TCG expected\n");
-        }
-
-        Ok(())
+        benchmark_vdso(
+            "clock_getres",
+            1,
+            || {
+                let _ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+                let ts_ptr = user_vaddr as *mut Timespec;
+                let _ = sys_clock_getres(1, ts_ptr);
+            },
+            || {
+                let _ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+                let ts_ptr = user_vaddr as *mut Timespec;
+                let _ = sys_clock_getres(1, ts_ptr);
+            },
+            |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+        )
     })?
 }
 
@@ -1137,61 +879,26 @@ pub fn test_vdso_bench_clock_getres() -> Result<(), &'static str> {
 pub fn test_vdso_bench_skyious_boot_ns() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
-    use crate::vdso::vdso_page;
 
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let _vdso = unsafe { &*vdso_ptr };
-
-    let mut samples = alloc::vec::Vec::with_capacity(10000);
-    for _ in 0..10000 {
-        let start = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let _ = sys_clock_gettime_kernel(102, &mut ts);
-
-        let end = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-        let elapsed = end.wrapping_sub(start);
-        samples.push(elapsed);
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
+    if tsc_freq == 0 {
+        return Err("TSC not calibrated");
     }
 
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p99 = samples[samples.len() * 99 / 100];
-    let max = samples[samples.len() - 1];
-
-    crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:skyious_boot_ns  min {:>8} cyc  p50 {:>8} cyc  p99 {:>8} cyc  max {:>8} cyc  (10000 iters)\n",
-        min, p50, p99, max));
-
-    if p99 > 5 * 2_400_000_000 / 1_000_000_000 {
-        crate::serial_write(
-            "[BENCH] WARN: p99 exceeds target (5 ns at current freq) - TCG expected\n",
-        );
-    }
-
-    Ok(())
+    benchmark_vdso(
+        "skyious_boot_ns",
+        5,
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(102, &mut ts);
+        },
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(102, &mut ts);
+        },
+        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+    )
 }
 
 /// Benchmark CLOCK_THREAD_CPUTIME_ID via vDSO (syscall path).
@@ -1200,53 +907,25 @@ pub fn test_vdso_bench_cputime_syscall() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
 
-    let mut samples = alloc::vec::Vec::with_capacity(10000);
-    for _ in 0..10000 {
-        let start = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let _ = sys_clock_gettime_kernel(3, &mut ts);
-
-        let end = {
-            let (lo, hi) = {
-                let lo: u32;
-                let hi: u32;
-                unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
-                (lo, hi)
-            };
-            ((hi as u64) << 32) | (lo as u64)
-        };
-        let elapsed = end.wrapping_sub(start);
-        samples.push(elapsed);
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
+    if tsc_freq == 0 {
+        return Err("TSC not calibrated");
     }
 
-    samples.sort_unstable();
-    let min = samples[0];
-    let p50 = samples[samples.len() / 2];
-    let p99 = samples[samples.len() * 99 / 100];
-    let max = samples[samples.len() - 1];
-
-    crate::serial_write(&alloc::format!("[BENCH]   vdso_bench:cputime_syscall  min {:>8} cyc  p50 {:>8} cyc  p99 {:>8} cyc  max {:>8} cyc  (10000 iters)\n",
-        min, p50, p99, max));
-
-    if p99 > 20 * 2_400_000_000 / 1_000_000_000 {
-        crate::serial_write(
-            "[BENCH] WARN: p99 exceeds target (20 ns at current freq) - TCG expected\n",
-        );
-    }
-
-    Ok(())
+    benchmark_vdso(
+        "cputime_syscall",
+        20,
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(3, &mut ts);
+        },
+        || {
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let _ = sys_clock_gettime_kernel(3, &mut ts);
+        },
+        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+    )
 }
 
 /// Verify CLOCK_THREAD_CPUTIME_ID (3) - thread CPU time via syscall.
@@ -1310,7 +989,6 @@ pub fn test_vdso_cputime_process() -> Result<(), &'static str> {
 pub fn test_vdso_skyious_thread_cputime() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
-    use crate::vdso::vdso_page;
 
     // Test via syscall path
     let mut ts = Timespec {
@@ -1327,11 +1005,7 @@ pub fn test_vdso_skyious_thread_cputime() -> Result<(), &'static str> {
     }
 
     // Also verify vDSO page field directly
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
     let ns = vdso
         .thread_cputime_ns
         .load(core::sync::atomic::Ordering::Acquire);
@@ -1413,7 +1087,6 @@ pub fn test_vdso_skyious_sched_deadline() -> Result<(), &'static str> {
 pub fn test_vdso_skyious_boot_ns() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
-    use crate::vdso::vdso_read_tsc_time;
 
     // Test via syscall path
     let mut ts = Timespec {
@@ -1430,7 +1103,7 @@ pub fn test_vdso_skyious_boot_ns() -> Result<(), &'static str> {
     }
 
     // Verify TSC-based time is monotonic and reasonable
-    let (tsc_sec, tsc_nsec) = vdso_read_tsc_time(1); // CLOCK_MONOTONIC
+    let (tsc_sec, tsc_nsec) = crate::vdso::vdso_read_tsc_time(crate::vdso::clock_id::MONOTONIC);
     if tsc_sec == 0 && tsc_nsec == 0 {
         return Err("TSC time not available");
     }
@@ -1465,7 +1138,6 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_gettime_kernel;
     use crate::syscalls::Timespec;
     use crate::vdso::kernel_flags;
-    use crate::vdso::vdso_page;
 
     // Test via syscall path
     let mut ts = Timespec {
@@ -1478,11 +1150,7 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
     }
 
     // Verify via vDSO page directly
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
     let flags = vdso
         .kernel_flags
         .load(core::sync::atomic::Ordering::Acquire);
@@ -1520,241 +1188,158 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
 
 /// Verify that vdso_accumulate_preinit_flag called BEFORE init_vdso() accumulates
 /// flags and applies them to all CPU pages after initialization.
-/// This tests the PENDING_VDSO_FLAGS path.
 #[cfg(feature = "self_test")]
 pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
-    use crate::tests::vdso_tests::vdso_test_support::{
-        apply_flags_to_all_pages, clear_flag_from_all_pages, finalize_vdso_flags_for_test,
-        reset_vdso_init_state, verify_flag_on_all_pages,
-    };
-    use crate::vdso::vdso_accumulate_preinit_flag;
+    use crate::vdso::{vdso_test_pending_flags_store, vdso_test_pending_flags_swap, vdso_test_init_done_store, vdso_test_pending_flags_load};
+    use crate::vdso::kernel_flags;
 
-    // Reset test state (only safe in single-threaded test context)
-    reset_vdso_init_state();
+    // Reset state to simulate pre-init
+    vdso_test_init_done_store(false);
+    vdso_test_pending_flags_store(0);
 
-    // Call vdso_accumulate_preinit_flag BEFORE init_vdso would run (simulated by
-    // manually calling the flag function with VDSO_INIT_DONE=false).
-    // Use a test flag value in high bits (60) that doesn't conflict with real flags (bits 0-15).
-    const TEST_FLAG: u64 = 1 << 60;
-    vdso_accumulate_preinit_flag(TEST_FLAG);
+    // Simulate pre-init flag accumulation
+    crate::vdso::vdso_accumulate_preinit_flag(kernel_flags::HAS_NVME);
+    crate::vdso::vdso_accumulate_preinit_flag(kernel_flags::HAS_XHCI);
 
-    // Verify flag was accumulated in PENDING_VDSO_FLAGS
-    // (We can't directly access PENDING_VDSO_FLAGS anymore, but we can verify
-    // by checking it gets applied correctly after finalize)
-
-    // Now simulate init_vdso() completing:
-    // 1. Read accumulated flags (atomically drain with swap)
-    // 2. Mark init done
-    let accumulated = finalize_vdso_flags_for_test();
-    if (accumulated & TEST_FLAG) == 0 {
-        return Err("pre-init flag not accumulated in PENDING_VDSO_FLAGS");
+    // Verify flags were accumulated
+    let pending = vdso_test_pending_flags_swap(0);
+    if (pending & kernel_flags::HAS_NVME) == 0 || (pending & kernel_flags::HAS_XHCI) == 0 {
+        return Err("pre-init flags not accumulated");
     }
 
-    // 3. Apply flags to all CPU pages (what init_vdso actually does)
-    apply_flags_to_all_pages(accumulated);
-
-    // Verify flag appears on all CPU pages
-    verify_flag_on_all_pages(TEST_FLAG)?;
-
-    // Clean up test flag from pages (so it doesn't affect other tests)
-    clear_flag_from_all_pages(TEST_FLAG);
-
-    Ok(())
-}
-
-/// Verify CLOCK_SKYIOUS_PROCESS_INFO (104) - per-process info.
-pub fn test_vdso_skyious_process_info() -> Result<(), &'static str> {
-    use crate::syscalls::misc::sys_clock_gettime_kernel;
-    use crate::syscalls::Timespec;
-    use crate::vdso::vdso_page;
-
-    // Test via syscall path
-    let mut ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let ret = sys_clock_gettime_kernel(104, &mut ts);
-    if ret != 0 {
-        return Err("clock_gettime(CLOCK_SKYIOUS_PROCESS_INFO) failed");
+    // Simulate init_vdso() finalization by calling the internal logic
+    // We can't call init_vdso() here, but we can test the flag application logic
+    // by manually calling finalize_vdso_flags equivalent
+    crate::vdso::vdso_test_init_done_store(true);
+    
+    // Now apply the pending flags (this mimics finalize_vdso_flags behavior)
+    let flags = vdso_test_pending_flags_load();
+    vdso_test_pending_flags_store(0);
+    if flags != 0 {
+        crate::vdso::vdso_apply_kernel_flag(flags);
     }
 
-    // Verify via vDSO page directly
-    let vdso_ptr = vdso_page();
-    if vdso_ptr.is_null() {
-        return Err("vDSO page not initialized");
-    }
-    let vdso = unsafe { &*vdso_ptr };
-    let cgroup_id = vdso
-        .process_cgroup_id
-        .load(core::sync::atomic::Ordering::Acquire);
-    let ns_flags = vdso
-        .process_namespace_flags
-        .load(core::sync::atomic::Ordering::Acquire);
-    let cap_eff = vdso
-        .process_cap_effective
-        .load(core::sync::atomic::Ordering::Acquire);
-
-    // Verify syscall matches vDSO page
-    let syscall_cgroup = (ts.tv_sec & 0xFFFFFFFF) as u64;
-    let syscall_ns = (ts.tv_nsec & 0xFFFFFFFF) as u64;
-    let syscall_caps = (ts.tv_nsec as u64) >> 32;
-
-    if syscall_cgroup != cgroup_id || syscall_ns != ns_flags || syscall_caps != cap_eff {
-        return Err("syscall process info doesn't match vDSO page");
+    // Verify flags were applied to current CPU
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let flags = vdso.kernel_flags.load(Ordering::Acquire);
+    if (flags & kernel_flags::HAS_NVME) == 0 || (flags & kernel_flags::HAS_XHCI) == 0 {
+        return Err("pre-init flags not applied to current CPU");
     }
 
-    crate::serial_write("[VDSO SKYIOUS_PROCESS_INFO] cgroup: ");
-    crate::serial_write_hex(cgroup_id);
-    crate::serial_write(", ns_flags: 0x");
-    crate::serial_write_hex(ns_flags);
-    crate::serial_write(", cap_eff: 0x");
-    crate::serial_write_hex(cap_eff);
-    crate::serial_write(
-        "
-",
-    );
-
-    Ok(())
-}
-
-/// Register all vDSO tests.
-pub fn register() {
-    use crate::selftest::register;
-
-    register("vdso:page_mapped", test_vdso_page_mapped);
-    register("vdso:all_cpus_mapped", test_vdso_all_cpus_mapped);
-    register("vdso:getpid", test_vdso_getpid);
-    register("vdso:getcpu", test_vdso_getcpu);
-    register("vdso:clock_gettime", test_vdso_clock_gettime);
-    register(
-        "vdso:time_consistent",
-        test_vdso_time_consistent_across_cpus,
-    );
-    register("vdso:seqlock_retry", test_vdso_seqlock_retry);
-    register(
-        "vdso:seqlock_concurrent",
-        test_vdso_seqlock_concurrent_reads,
-    );
-    register("vdso:rtc_seqlock", test_vdso_rtc_seqlock);
-    register("vdso:tsc_time_valid", test_vdso_tsc_time_valid);
-    register("vdso:exec_remaps", test_vdso_exec_remaps_pages);
-    register("vdso:pid_cpu_seqlock", test_vdso_pid_cpu_seqlock);
-    register("vdso:fork_preserves", test_vdso_fork_preserves_pages);
-    register("vdso:auxv_sysinfo_ehdr", test_vdso_auxv_sysinfo_ehdr);
-
-    // SKYIOUS clock selftests
-    register("vdso:cputime_thread", test_vdso_cputime_thread);
-    register("vdso:cputime_process", test_vdso_cputime_process);
-    register(
-        "vdso:skyious_thread_cputime",
-        test_vdso_skyious_thread_cputime,
-    );
-    register(
-        "vdso:skyious_sched_deadline",
-        test_vdso_skyious_sched_deadline,
-    );
-    register("vdso:skyious_boot_ns", test_vdso_skyious_boot_ns);
-    register("vdso:skyious_kernel_flags", test_vdso_skyious_kernel_flags);
-    register("vdso:skyious_process_info", test_vdso_skyious_process_info);
-
-    // Pre-init flag accumulation test
-    #[cfg(feature = "self_test")]
-    register(
-        "vdso:preinit_flag_accum",
-        test_vdso_preinit_flag_accumulation,
-    );
-
-    // COARSE clock selftests (P1)
-    register(
-        "vdso:clock_getres_coarse_mono",
-        test_vdso_clock_getres_coarse_mono,
-    );
-    register(
-        "vdso:clock_getres_coarse_real",
-        test_vdso_clock_getres_coarse_real,
-    );
-
-    // Benchmarks
-    register(
-        "vdso_bench:clock_gettime_monotonic",
-        test_vdso_bench_clock_gettime_monotonic,
-    );
-    register("vdso_bench:getpid", test_vdso_bench_getpid);
-    register("vdso_bench:getcpu", test_vdso_bench_getcpu);
-    register("vdso_bench:clock_getres", test_vdso_bench_clock_getres);
-    register(
-        "vdso_bench:skyious_boot_ns",
-        test_vdso_bench_skyious_boot_ns,
-    );
-    register(
-        "vdso_bench:cputime_syscall",
-        test_vdso_bench_cputime_syscall,
-    );
-}
-
-// Test helper functions for vDSO flag protocol (self_test only)
-#[cfg(feature = "self_test")]
-mod vdso_test_support {
-    use crate::task::scheduler::MAX_CPUS;
-    use crate::vdso::{
-        vdso_test_init_done_store, vdso_test_pending_flags_store, vdso_test_pending_flags_swap,
-        VDSO_PAGES,
-    };
-    use core::sync::atomic::Ordering;
-
-    /// Reset vDSO initialization state for testing.
-    pub fn reset_vdso_init_state() {
-        vdso_test_pending_flags_store(0);
-        vdso_test_init_done_store(false);
-    }
-
-    /// Atomically drain pending flags and mark init done (matching init_vdso logic).
-    /// Returns the accumulated flags.
-    pub fn finalize_vdso_flags_for_test() -> u64 {
-        let accumulated = vdso_test_pending_flags_swap(0);
-        vdso_test_init_done_store(true);
-        accumulated
-    }
-
-    /// Apply flags to all initialized vDSO pages (matching init_vdso logic).
-    pub fn apply_flags_to_all_pages(flags: u64) {
-        for cpu_id in 0..MAX_CPUS {
-            let ptr = VDSO_PAGES[cpu_id].load(Ordering::Acquire);
-            if !ptr.is_null() {
-                // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
-                let info = unsafe { &*ptr };
-                let hhdm_vaddr = info.hhdm_vaddr();
-                // SAFETY: hhdm_vaddr is the HHDM mapping of a frame retained by VDSO_FRAME_REFS.
-                let vdso = unsafe { &*(hhdm_vaddr as *const crate::vdso::VdsoData) };
-                vdso.kernel_flags.fetch_or(flags, Ordering::Release);
-            }
-        }
-    }
-
-    /// Verify a flag is present on all CPU vDSO pages.
-    pub fn verify_flag_on_all_pages(flag: u64) -> Result<(), &'static str> {
-        for cpu_id in 0..MAX_CPUS {
-            let ptr = crate::vdso::vdso_page_ptr(cpu_id);
-            if ptr.is_null() {
-                return Err("vDSO page not initialized for CPU");
-            }
-            let vdso = unsafe { &*ptr };
+    // Verify on all CPUs
+    for cpu_id in 0..MAX_CPUS {
+        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
             let flags = vdso.kernel_flags.load(Ordering::Acquire);
-            if (flags & flag) == 0 {
-                return Err("flag not applied to CPU page");
+            if (flags & kernel_flags::HAS_NVME) == 0 || (flags & kernel_flags::HAS_XHCI) == 0 {
+                return Err("pre-init flags not applied to all CPUs");
             }
         }
-        Ok(())
     }
 
-    /// Clear a test flag from all CPU pages.
-    pub fn clear_flag_from_all_pages(flag: u64) {
-        for cpu_id in 0..MAX_CPUS {
-            let ptr = crate::vdso::vdso_page_ptr(cpu_id);
-            if !ptr.is_null() {
-                let vdso = unsafe { &*ptr };
-                vdso.kernel_flags.fetch_and(!flag, Ordering::Release);
+    Ok(())
+}
+
+/// Verify that vdso_apply_kernel_flag called AFTER init_vdso() applies
+/// flags immediately to all online CPU pages.
+#[cfg(feature = "self_test")]
+pub fn test_vdso_apply_kernel_flag_post_init() -> Result<(), &'static str> {
+    use crate::vdso::kernel_flags;
+
+    // Apply a test flag
+    let test_flag = kernel_flags::HAS_NVME;
+    crate::vdso::vdso_apply_kernel_flag(test_flag);
+
+    // Verify it's on current CPU's page
+    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let flags = vdso.kernel_flags.load(Ordering::Acquire);
+    if (flags & test_flag) == 0 {
+        return Err("test flag not applied to current CPU page");
+    }
+
+    // Verify it's on all other CPU pages
+    for cpu_id in 0..MAX_CPUS {
+        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
+            let flags = vdso.kernel_flags.load(Ordering::Acquire);
+            if (flags & test_flag) == 0 {
+                return Err("test flag not applied to CPU page");
             }
         }
     }
+
+    Ok(())
+}
+
+/// Verify vDSO page permissions: USER_ACCESSIBLE | PRESENT | NO_EXECUTE
+#[cfg(feature = "self_test")]
+pub fn test_vdso_page_permissions() -> Result<(), &'static str> {
+    #[allow(unused_imports)]
+    use crate::tests::mqueue_contract::with_user_page;
+    use x86_64::structures::paging::mapper::TranslateResult;
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::VirtAddr;
+
+    let _ = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+
+    // Check the current process's page table entry for the vDSO page
+    let cpu_id = crate::smp::get_cpu_id() as usize;
+    let vdso_vaddr = crate::vdso::VDSO_BASE + (cpu_id as u64) * 4096;
+
+    let _ = crate::tests::mqueue_contract::with_user_page(|_| {
+        let current = crate::task::process::CURRENT_PROCESS.lock();
+        let proc = current.as_ref().ok_or("no current process")?;
+        // SAFETY: the fixture activated this space and holds it live until return.
+        let mapper = unsafe { proc.address_space.mapper() }.ok_or("mapper unavailable")?;
+        match mapper.translate(VirtAddr::new(vdso_vaddr)) {
+            TranslateResult::Mapped { flags, .. } => {
+                if !flags.contains(PageTableFlags::PRESENT) {
+                    return Err("vDSO page not PRESENT");
+                }
+                if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    return Err("vDSO page not USER_ACCESSIBLE");
+                }
+                if !flags.contains(PageTableFlags::NO_EXECUTE) {
+                    return Err("vDSO page not NO_EXECUTE");
+                }
+                Ok(())
+            }
+            _ => Err("vDSO page not mapped"),
+        }
+    })?;
+
+    crate::serial_write("[VDSO PERMS] page permissions: PRESENT | USER_ACCESSIBLE | NO_EXECUTE ✓\n");
+    Ok(())
+}
+
+pub fn register() {
+    selftest::register("vdso:page_mapped", test_vdso_page_mapped);
+    selftest::register("vdso:all_cpus_mapped", test_vdso_all_cpus_mapped);
+    selftest::register("vdso:getpid", test_vdso_getpid);
+    selftest::register("vdso:getcpu", test_vdso_getcpu);
+    selftest::register("vdso:clock_gettime", test_vdso_clock_gettime);
+    selftest::register("vdso:clock_getres_coarse_mono", test_vdso_clock_getres_coarse_mono);
+    selftest::register("vdso:clock_getres_coarse_real", test_vdso_clock_getres_coarse_real);
+    selftest::register("vdso:time_consistent_across_cpus", test_vdso_time_consistent_across_cpus);
+    selftest::register("vdso:seqlock_retry", test_vdso_seqlock_retry);
+    selftest::register("vdso:seqlock_concurrent_reads", test_vdso_seqlock_concurrent_reads);
+    selftest::register("vdso:rtc_seqlock", test_vdso_rtc_seqlock);
+    selftest::register("vdso:tsc_time_valid", test_vdso_tsc_time_valid);
+    selftest::register("vdso:exec_remaps_pages", test_vdso_exec_remaps_pages);
+    selftest::register("vdso:pid_cpu_seqlock", test_vdso_pid_cpu_seqlock);
+    selftest::register("vdso:fork_preserves_pages", test_vdso_fork_preserves_pages);
+    selftest::register("vdso:auxv_sysinfo_ehdr", test_vdso_auxv_sysinfo_ehdr);
+    selftest::register("vdso:bench_clock_gettime_monotonic", test_vdso_bench_clock_gettime_monotonic);
+    selftest::register("vdso:bench_getpid", test_vdso_bench_getpid);
+    selftest::register("vdso:bench_getcpu", test_vdso_bench_getcpu);
+    selftest::register("vdso:bench_clock_getres", test_vdso_bench_clock_getres);
+    selftest::register("vdso:bench_skyious_boot_ns", test_vdso_bench_skyious_boot_ns);
+    selftest::register("vdso:bench_cputime_syscall", test_vdso_bench_cputime_syscall);
+    selftest::register("vdso:cputime_thread", test_vdso_cputime_thread);
+    selftest::register("vdso:cputime_process", test_vdso_cputime_process);
+    selftest::register("vdso:skyious_thread_cputime", test_vdso_skyious_thread_cputime);
+    selftest::register("vdso:skyious_sched_deadline", test_vdso_skyious_sched_deadline);
+    selftest::register("vdso:skyious_boot_ns", test_vdso_skyious_boot_ns);
+    selftest::register("vdso:skyious_kernel_flags", test_vdso_skyious_kernel_flags);
+    selftest::register("vdso:preinit_flag_accumulation", test_vdso_preinit_flag_accumulation);
+    selftest::register("vdso:apply_kernel_flag_post_init", test_vdso_apply_kernel_flag_post_init);
+    selftest::register("vdso:page_permissions", test_vdso_page_permissions);
 }

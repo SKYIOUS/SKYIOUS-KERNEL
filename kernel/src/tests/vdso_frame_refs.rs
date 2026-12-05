@@ -1,7 +1,9 @@
 //! Regression coverage for shared vDSO frame ownership.
 
-use super::*;
 use crate::memory::{buddy::BuddyFrameAllocator, frame_info, paging::AddressSpace};
+use crate::vdso::{vdso_map_into, vdso_map_cpu_page_into, VDSO_PAGES};
+use core::sync::atomic::Ordering;
+use x86_64::VirtAddr;
 
 pub(crate) fn test_frame_references() -> Result<(), &'static str> {
     let mut frames = alloc::vec::Vec::new();
@@ -11,7 +13,7 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
             return Err("vDSO frame not initialized");
         }
         // SAFETY: init_vdso publishes permanent, initialized page info before selftests.
-        let frame = unsafe { (*ptr).frame };
+        let frame = unsafe { (*ptr).frame() };
         let count = frame_info::count(frame.start_address());
         if count == 0 {
             return Err("vDSO frame lacks kernel reference");
@@ -77,7 +79,7 @@ fn test_mapper(
     // all backed by valid frames reachable through the permanent HHDM mapping.
     Ok(unsafe {
         x86_64::structures::paging::OffsetPageTable::new(
-            &mut *addr.as_mut_ptr(),
+            &mut *(addr.as_u64() as *mut x86_64::structures::paging::PageTable),
             VirtAddr::new(offset),
         )
     })

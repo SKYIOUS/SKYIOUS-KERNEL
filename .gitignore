@@ -49,6 +49,8 @@ Thumbs.db
 *.code-workspace
 *.sublime-project
 *.sublime-workspace
+.goal/
+.goal-task/
 
 # OS junk
 desktop.ini

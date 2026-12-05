@@ -811,10 +811,26 @@ pub fn is_cpu_online(cpu_id: usize) -> bool {
     ONLINE_CPUS.load(Ordering::Acquire) & (1u64 << cpu_id) != 0
 }
 
-/// Iterate over online CPU IDs.
+/// Iterate over online CPU IDs (allocating version for thread context).
 pub fn online_cpu_ids() -> alloc::vec::Vec<usize> {
     let mask = ONLINE_CPUS.load(Ordering::Acquire);
     (0..MAX_CPUS).filter(|&i| mask & (1u64 << i) != 0).collect()
+}
+
+/// Get online CPU IDs into a caller-provided slice (IRQ-safe, no allocation).
+/// Returns the count of online CPUs and fills the slice with CPU IDs.
+/// Suitable for IRQ context where allocation is forbidden.
+/// Panics if slice is smaller than MAX_CPUS.
+pub fn online_cpu_ids_into(array: &mut [usize]) -> usize {
+    let mask = ONLINE_CPUS.load(Ordering::Acquire);
+    let mut count = 0;
+    for i in 0..MAX_CPUS {
+        if mask & (1u64 << i) != 0 {
+            array[count] = i;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Thread-context sleep until tick `target` — the shared body of
