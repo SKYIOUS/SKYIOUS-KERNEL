@@ -17,9 +17,7 @@ mod time;
 
 // Test-only items (only available with self_test feature)
 #[cfg(feature = "self_test")]
-pub use flags::{
-    vdso_test_pending_flags_load, vdso_test_pending_flags_store, vdso_test_pending_flags_swap,
-};
+pub use flags::{finalize_vdso_flags, vdso_test_pending_flags_load};
 #[cfg(feature = "self_test")]
 pub use page::vdso_test_init_done_store;
 #[cfg(feature = "self_test")]
@@ -28,9 +26,7 @@ pub use time::{get_cached_rtc, test_realtime_sample_base};
 pub use data::VdsoData;
 
 #[allow(unused_imports)]
-pub use flags::{
-    kernel_flags, vdso_accumulate_preinit_flag, vdso_apply_kernel_flag, vdso_apply_pending_flags,
-};
+pub use flags::{kernel_flags, vdso_accumulate_preinit_flag, vdso_apply_kernel_flag};
 
 #[allow(unused_imports)]
 pub use page::{

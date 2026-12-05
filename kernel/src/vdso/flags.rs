@@ -1,5 +1,6 @@
 //! vDSO kernel feature flags management.
 
+use super::page::{vdso_get_cpu, VDSO_INIT_DONE};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Kernel feature flags for CLOCK_SKYIOUS_KERNEL_FLAGS (103).
@@ -15,73 +16,46 @@ pub mod kernel_flags {
                                             // Bits 4-15 reserved for net stack version and FS features
 }
 
-/// Accumulated kernel feature flags from drivers (PCI, etc.) that need to be
-/// applied to vDSO pages. Drivers may call vdso_set_kernel_flag before vDSO
-/// is initialized; those flags are stored here and applied in init_vdso().
+/// Driver flags queued while vDSO pages are being initialized.
 static PENDING_VDSO_FLAGS: AtomicU64 = AtomicU64::new(0);
 
-/// Accumulate a kernel feature flag for later application by init_vdso().
-/// Must be called before init_vdso() completes (single-threaded boot context).
-/// Uses Release ordering to pair with init_vdso()'s Acquire swap.
+/// Record a driver flag before or after vDSO initialization.
 pub fn vdso_accumulate_preinit_flag(flag: u64) {
-    PENDING_VDSO_FLAGS.fetch_or(flag, Ordering::Release);
+    vdso_apply_kernel_flag(flag);
 }
 
 /// Apply a kernel feature flag to all initialized vDSO pages.
-/// Must be called after init_vdso() completes. Safe to call from any context
-/// (driver init, workqueues, IRQ). Iterates online CPUs and applies flags atomically
-/// via fetch_or on each page's kernel_flags.
-/// If called before init_vdso() completes, accumulates the flag into PENDING_VDSO_FLAGS
-/// to be applied when init completes.
+/// Calls before initialization queue the flag. Safe in IRQ context.
 pub fn vdso_apply_kernel_flag(flag: u64) {
-    if !crate::vdso::page::VDSO_INIT_DONE.load(Ordering::Acquire) {
-        // Before init: accumulate into PENDING_VDSO_FLAGS for later application
-        PENDING_VDSO_FLAGS.fetch_or(flag, Ordering::Release);
-        return;
+    let flag = if VDSO_INIT_DONE.load(Ordering::Acquire) {
+        flag
+    } else {
+        // Order the enqueue and recheck against the finalizer's ready store and
+        // drain. If the enqueue missed that drain, the recheck must see ready.
+        PENDING_VDSO_FLAGS.fetch_or(flag, Ordering::SeqCst);
+        if !VDSO_INIT_DONE.load(Ordering::SeqCst) {
+            return;
+        }
+        PENDING_VDSO_FLAGS.swap(0, Ordering::SeqCst)
+    };
+    if flag != 0 {
+        for cpu_id in 0..crate::task::scheduler::MAX_CPUS {
+            if let Some(vdso) = vdso_get_cpu(cpu_id) {
+                vdso.kernel_flags.fetch_or(flag, Ordering::Release);
+            }
+        }
     }
-    let mut cpu_array = [0usize; crate::task::scheduler::MAX_CPUS];
-    let cpu_count = crate::task::scheduler::online_cpu_ids_into(&mut cpu_array);
-    crate::vdso::page::vdso_for_each_online_cpu(&cpu_array[..cpu_count], |_, vdso| {
-        vdso.kernel_flags.fetch_or(flag, Ordering::Release);
-    });
 }
 
 /// Finalize vDSO flags: mark init done, drain pending flags, and apply combined flags.
 /// Called at the end of init_vdso(). Separates flag protocol from page allocation.
 pub fn finalize_vdso_flags(cpu0_flags: u64) {
-    // Single-threaded early boot: no race on INIT_DONE.
-    // Just store true and drain pending flags atomically.
-    crate::vdso::page::VDSO_INIT_DONE.store(true, Ordering::Release);
-    let final_flags = cpu0_flags | PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
-    if final_flags != 0 {
-        vdso_apply_kernel_flag(final_flags);
-    }
+    VDSO_INIT_DONE.store(true, Ordering::SeqCst);
+    vdso_apply_kernel_flag(cpu0_flags | PENDING_VDSO_FLAGS.swap(0, Ordering::SeqCst));
 }
 
-/// Drain any pending flags and apply them to all CPU pages.
-/// Can be called after init_vdso() to apply flags accumulated after init (e.g., from PCI enumeration).
-#[cfg(target_arch = "x86_64")]
-pub fn vdso_apply_pending_flags() {
-    let pending = PENDING_VDSO_FLAGS.swap(0, Ordering::Acquire);
-    if pending != 0 {
-        vdso_apply_kernel_flag(pending);
-    }
-}
-
-/// Test-only accessors for vDSO protocol statics.
-/// Only available when `self_test` feature is enabled.
+/// Inspect flags queued during the selftest.
 #[cfg(feature = "self_test")]
-#[allow(dead_code)]
-pub fn vdso_test_pending_flags_store(v: u64) {
-    PENDING_VDSO_FLAGS.store(v, Ordering::Release);
-}
-#[cfg(feature = "self_test")]
-#[allow(dead_code)]
-pub fn vdso_test_pending_flags_swap(v: u64) -> u64 {
-    PENDING_VDSO_FLAGS.swap(v, Ordering::Acquire)
-}
-#[cfg(feature = "self_test")]
-#[allow(dead_code)]
 pub fn vdso_test_pending_flags_load() -> u64 {
     PENDING_VDSO_FLAGS.load(Ordering::Acquire)
 }

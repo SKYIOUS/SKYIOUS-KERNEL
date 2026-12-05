@@ -1252,85 +1252,50 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
 /// flags and applies them to all CPU pages after initialization.
 #[cfg(feature = "self_test")]
 pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
-    use crate::vdso::kernel_flags;
     use crate::vdso::{
-        vdso_test_init_done_store, vdso_test_pending_flags_load, vdso_test_pending_flags_store,
-        vdso_test_pending_flags_swap,
+        finalize_vdso_flags, vdso_accumulate_preinit_flag, vdso_test_init_done_store,
+        vdso_test_pending_flags_load,
     };
 
-    // Reset state to simulate pre-init
     vdso_test_init_done_store(false);
-    vdso_test_pending_flags_store(0);
+    vdso_accumulate_preinit_flag(1 << 62);
+    vdso_accumulate_preinit_flag(1 << 63);
+    let pending = vdso_test_pending_flags_load();
+    finalize_vdso_flags(0);
 
-    // Simulate pre-init flag accumulation
-    crate::vdso::vdso_accumulate_preinit_flag(kernel_flags::HAS_NVME);
-    crate::vdso::vdso_accumulate_preinit_flag(kernel_flags::HAS_XHCI);
-
-    // Verify flags were accumulated
-    let pending = vdso_test_pending_flags_swap(0);
-    if (pending & kernel_flags::HAS_NVME) == 0 || (pending & kernel_flags::HAS_XHCI) == 0 {
+    let mask = (1 << 62) | (1 << 63);
+    let applied = check_and_clear_test_flags(mask);
+    if pending & mask != mask {
         return Err("pre-init flags not accumulated");
     }
-
-    // Simulate init_vdso() finalization by calling the internal logic
-    // We can't call init_vdso() here, but we can test the flag application logic
-    // by manually calling finalize_vdso_flags equivalent
-    crate::vdso::vdso_test_init_done_store(true);
-
-    // Now apply the pending flags (this mimics finalize_vdso_flags behavior)
-    let flags = vdso_test_pending_flags_load();
-    vdso_test_pending_flags_store(0);
-    if flags != 0 {
-        crate::vdso::vdso_apply_kernel_flag(flags);
-    }
-
-    // Verify flags were applied to current CPU
-    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
-    let flags = vdso.kernel_flags.load(Ordering::Acquire);
-    if (flags & kernel_flags::HAS_NVME) == 0 || (flags & kernel_flags::HAS_XHCI) == 0 {
-        return Err("pre-init flags not applied to current CPU");
-    }
-
-    // Verify on all CPUs
-    for cpu_id in 0..MAX_CPUS {
-        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
-            let flags = vdso.kernel_flags.load(Ordering::Acquire);
-            if (flags & kernel_flags::HAS_NVME) == 0 || (flags & kernel_flags::HAS_XHCI) == 0 {
-                return Err("pre-init flags not applied to all CPUs");
-            }
-        }
-    }
-
-    Ok(())
+    applied
 }
 
-/// Verify that vdso_apply_kernel_flag called AFTER init_vdso() applies
-/// flags immediately to all online CPU pages.
+/// Verify that the driver flag entry point applies late flags to all initialized pages.
 #[cfg(feature = "self_test")]
 pub fn test_vdso_apply_kernel_flag_post_init() -> Result<(), &'static str> {
-    use crate::vdso::kernel_flags;
+    use crate::vdso::{vdso_accumulate_preinit_flag, vdso_test_pending_flags_load};
 
-    // Apply a test flag
-    let test_flag = kernel_flags::HAS_NVME;
-    crate::vdso::vdso_apply_kernel_flag(test_flag);
-
-    // Verify it's on current CPU's page
-    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
-    let flags = vdso.kernel_flags.load(Ordering::Acquire);
-    if (flags & test_flag) == 0 {
-        return Err("test flag not applied to current CPU page");
+    vdso_accumulate_preinit_flag(1 << 63);
+    let applied = check_and_clear_test_flags(1 << 63);
+    if vdso_test_pending_flags_load() != 0 {
+        return Err("late flag was left pending");
     }
+    applied
+}
 
-    // Verify it's on all other CPU pages
+#[cfg(feature = "self_test")]
+fn check_and_clear_test_flags(mask: u64) -> Result<(), &'static str> {
+    // Only synthetic bits are modified, so device capability flags are preserved.
+    let mut missing = false;
     for cpu_id in 0..MAX_CPUS {
-        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
-            let flags = vdso.kernel_flags.load(Ordering::Acquire);
-            if (flags & test_flag) == 0 {
-                return Err("test flag not applied to CPU page");
-            }
+        if let Some(vdso) = vdso_get_cpu(cpu_id) {
+            missing |= vdso.kernel_flags.fetch_and(!mask, Ordering::AcqRel) & mask != mask;
         }
     }
-
+    if missing {
+        return Err("test flags not applied to all initialized CPU pages");
+    }
     Ok(())
 }
 

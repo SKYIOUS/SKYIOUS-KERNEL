@@ -85,20 +85,6 @@ pub fn vdso_get_cpu(cpu_id: usize) -> Option<&'static VdsoData> {
     Some(unsafe { &*(info.hhdm_vaddr() as *const VdsoData) })
 }
 
-/// Iterate over online CPUs using a pre-captured array (IRQ-safe, no allocation).
-/// Caller must provide a fixed-size array and the count from `online_cpu_ids_into`.
-#[inline]
-pub fn vdso_for_each_online_cpu<F>(cpus: &[usize], mut f: F)
-where
-    F: FnMut(usize, &VdsoData),
-{
-    for &cpu_id in cpus {
-        if let Some(vdso) = vdso_get_cpu(cpu_id) {
-            f(cpu_id, vdso);
-        }
-    }
-}
-
 /// Get pointer to the current CPU's vDSO page (via HHDM for kernel access).
 /// The seqlock in VdsoData protects data consistency for concurrent readers/writers.
 /// Returns null if vDSO not initialized for this CPU.
@@ -237,8 +223,6 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
     }
 
     // Combine CPU 0's flags (AVX2) with any accumulated driver flags.
-    // This runs single-threaded during early boot (before SMP bringup),
-    // so no lock needed for PENDING_VDSO_FLAGS / VDSO_PAGES.
     let cpu0_ptr = VDSO_PAGES[0].load(Ordering::Acquire);
     let mut cpu0_flags = 0u64;
     if !cpu0_ptr.is_null() {
