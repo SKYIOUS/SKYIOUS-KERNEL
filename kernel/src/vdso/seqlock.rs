@@ -72,11 +72,15 @@ mod tests {
         let seq = AtomicU64::new(0);
         let mut data = 0u64;
 
-        seqlock_write(&seq, || { data = 42; });
+        seqlock_write(&seq, || {
+            data = 42;
+        });
         let result = seqlock_read(&seq, || data);
         assert_eq!(result, Some(42));
 
-        seqlock_write(&seq, || { data = 84; });
+        seqlock_write(&seq, || {
+            data = 84;
+        });
         let result = seqlock_read(&seq, || data);
         assert_eq!(result, Some(84));
     }
@@ -86,7 +90,9 @@ mod tests {
         let seq = AtomicU64::new(0);
         let mut data = 0u64;
 
-        seqlock_write(&seq, || { data = 42; });
+        seqlock_write(&seq, || {
+            data = 42;
+        });
         let result = seqlock_read_irq_safe(&seq, || data);
         assert_eq!(result, Some(42));
 

@@ -3,7 +3,9 @@
 use crate::selftest;
 use crate::syscalls::process_lifecycle::sys_getpid;
 use crate::task::scheduler::MAX_CPUS;
-use crate::vdso::{vdso_get_cpu, vdso_virt_addr_for_cpu, VDSO_BASE, seqlock_read_pid_cpu, seqlock_read_time};
+use crate::vdso::{
+    seqlock_read_pid_cpu, seqlock_read_time, vdso_get_cpu, vdso_virt_addr_for_cpu, VDSO_BASE,
+};
 use core::sync::atomic::Ordering;
 use x86_64::structures::paging::mapper::TranslateResult;
 use x86_64::structures::paging::Translate;
@@ -206,7 +208,8 @@ pub fn test_vdso_clock_gettime() -> Result<(), &'static str> {
             vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
             vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
         )
-    }).expect("seqlock read failed");
+    })
+    .expect("seqlock read failed");
 
     // nanoseconds should be in valid range
     if vdso_nsec < 0 || vdso_nsec >= 1_000_000_000 {
@@ -292,7 +295,8 @@ pub fn test_vdso_time_consistent_across_cpus() -> Result<(), &'static str> {
             vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
             vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
         )
-    }).expect("seqlock read failed");
+    })
+    .expect("seqlock read failed");
     let local_total_ns = local_sec * 1_000_000_000 + local_nsec;
 
     // Compare with other CPU pages (they should be very close)
@@ -307,7 +311,8 @@ pub fn test_vdso_time_consistent_across_cpus() -> Result<(), &'static str> {
                 other_vdso.monotonic_sec.load(Ordering::Relaxed) as i64,
                 other_vdso.monotonic_nsec.load(Ordering::Relaxed) as i64,
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
         let other_total_ns = other_sec * 1_000_000_000 + other_nsec;
 
         // Allow up to 1 tick (10ms) difference between CPU pages
@@ -377,7 +382,8 @@ pub fn test_vdso_seqlock_concurrent_reads() -> Result<(), &'static str> {
                 vdso.monotonic_sec.load(Ordering::Relaxed),
                 vdso.monotonic_nsec.load(Ordering::Relaxed),
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
         successful_reads += 1;
 
         // Read PID/CPU with pid_cpu_seq seqlock
@@ -386,7 +392,8 @@ pub fn test_vdso_seqlock_concurrent_reads() -> Result<(), &'static str> {
                 vdso.pid.load(Ordering::Relaxed),
                 vdso.cpu_id.load(Ordering::Relaxed),
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
         successful_reads += 1;
     }
 
@@ -509,7 +516,8 @@ pub fn test_vdso_pid_cpu_seqlock() -> Result<(), &'static str> {
                 vdso.pid.load(Ordering::Relaxed),
                 vdso.cpu_id.load(Ordering::Relaxed),
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
         consistent_reads += 1;
     }
 
@@ -784,14 +792,25 @@ pub fn test_vdso_bench_clock_gettime_monotonic() -> Result<(), &'static str> {
         "clock_gettime_monotonic",
         5,
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(1, &mut ts);
         },
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(1, &mut ts);
         },
-        |cycles| (((cycles as u128 * tsc_mult as u128) >> tsc_shift) as u64, "ns"),
+        |cycles| {
+            (
+                ((cycles as u128 * tsc_mult as u128) >> tsc_shift) as u64,
+                "ns",
+            )
+        },
     )
 }
 
@@ -815,7 +834,12 @@ pub fn test_vdso_bench_getpid() -> Result<(), &'static str> {
         || {
             let _ = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed));
         },
-        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+        |cycles| {
+            (
+                ((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64,
+                "ns",
+            )
+        },
     )
 }
 
@@ -839,7 +863,12 @@ pub fn test_vdso_bench_getcpu() -> Result<(), &'static str> {
         || {
             let _ = seqlock_read_pid_cpu(vdso, || vdso.cpu_id.load(Ordering::Relaxed));
         },
-        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+        |cycles| {
+            (
+                ((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64,
+                "ns",
+            )
+        },
     )
 }
 
@@ -860,16 +889,27 @@ pub fn test_vdso_bench_clock_getres() -> Result<(), &'static str> {
             "clock_getres",
             1,
             || {
-                let _ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+                let _ts = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
                 let ts_ptr = user_vaddr as *mut Timespec;
                 let _ = sys_clock_getres(1, ts_ptr);
             },
             || {
-                let _ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+                let _ts = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
                 let ts_ptr = user_vaddr as *mut Timespec;
                 let _ = sys_clock_getres(1, ts_ptr);
             },
-            |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+            |cycles| {
+                (
+                    ((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64,
+                    "ns",
+                )
+            },
         )
     })?
 }
@@ -890,14 +930,25 @@ pub fn test_vdso_bench_skyious_boot_ns() -> Result<(), &'static str> {
         "skyious_boot_ns",
         5,
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(102, &mut ts);
         },
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(102, &mut ts);
         },
-        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+        |cycles| {
+            (
+                ((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64,
+                "ns",
+            )
+        },
     )
 }
 
@@ -917,14 +968,25 @@ pub fn test_vdso_bench_cputime_syscall() -> Result<(), &'static str> {
         "cputime_syscall",
         20,
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(3, &mut ts);
         },
         || {
-            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             let _ = sys_clock_gettime_kernel(3, &mut ts);
         },
-        |cycles| (((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64, "ns"),
+        |cycles| {
+            (
+                ((cycles as u128 * 1_000_000_000u128) / tsc_freq as u128) as u64,
+                "ns",
+            )
+        },
     )
 }
 
@@ -1190,8 +1252,11 @@ pub fn test_vdso_skyious_kernel_flags() -> Result<(), &'static str> {
 /// flags and applies them to all CPU pages after initialization.
 #[cfg(feature = "self_test")]
 pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
-    use crate::vdso::{vdso_test_pending_flags_store, vdso_test_pending_flags_swap, vdso_test_init_done_store, vdso_test_pending_flags_load};
     use crate::vdso::kernel_flags;
+    use crate::vdso::{
+        vdso_test_init_done_store, vdso_test_pending_flags_load, vdso_test_pending_flags_store,
+        vdso_test_pending_flags_swap,
+    };
 
     // Reset state to simulate pre-init
     vdso_test_init_done_store(false);
@@ -1211,7 +1276,7 @@ pub fn test_vdso_preinit_flag_accumulation() -> Result<(), &'static str> {
     // We can't call init_vdso() here, but we can test the flag application logic
     // by manually calling finalize_vdso_flags equivalent
     crate::vdso::vdso_test_init_done_store(true);
-    
+
     // Now apply the pending flags (this mimics finalize_vdso_flags behavior)
     let flags = vdso_test_pending_flags_load();
     vdso_test_pending_flags_store(0);
@@ -1306,7 +1371,9 @@ pub fn test_vdso_page_permissions() -> Result<(), &'static str> {
         }
     })?;
 
-    crate::serial_write("[VDSO PERMS] page permissions: PRESENT | USER_ACCESSIBLE | NO_EXECUTE ✓\n");
+    crate::serial_write(
+        "[VDSO PERMS] page permissions: PRESENT | USER_ACCESSIBLE | NO_EXECUTE ✓\n",
+    );
     Ok(())
 }
 
@@ -1316,30 +1383,63 @@ pub fn register() {
     selftest::register("vdso:getpid", test_vdso_getpid);
     selftest::register("vdso:getcpu", test_vdso_getcpu);
     selftest::register("vdso:clock_gettime", test_vdso_clock_gettime);
-    selftest::register("vdso:clock_getres_coarse_mono", test_vdso_clock_getres_coarse_mono);
-    selftest::register("vdso:clock_getres_coarse_real", test_vdso_clock_getres_coarse_real);
-    selftest::register("vdso:time_consistent_across_cpus", test_vdso_time_consistent_across_cpus);
+    selftest::register(
+        "vdso:clock_getres_coarse_mono",
+        test_vdso_clock_getres_coarse_mono,
+    );
+    selftest::register(
+        "vdso:clock_getres_coarse_real",
+        test_vdso_clock_getres_coarse_real,
+    );
+    selftest::register(
+        "vdso:time_consistent_across_cpus",
+        test_vdso_time_consistent_across_cpus,
+    );
     selftest::register("vdso:seqlock_retry", test_vdso_seqlock_retry);
-    selftest::register("vdso:seqlock_concurrent_reads", test_vdso_seqlock_concurrent_reads);
+    selftest::register(
+        "vdso:seqlock_concurrent_reads",
+        test_vdso_seqlock_concurrent_reads,
+    );
     selftest::register("vdso:rtc_seqlock", test_vdso_rtc_seqlock);
     selftest::register("vdso:tsc_time_valid", test_vdso_tsc_time_valid);
     selftest::register("vdso:exec_remaps_pages", test_vdso_exec_remaps_pages);
     selftest::register("vdso:pid_cpu_seqlock", test_vdso_pid_cpu_seqlock);
     selftest::register("vdso:fork_preserves_pages", test_vdso_fork_preserves_pages);
     selftest::register("vdso:auxv_sysinfo_ehdr", test_vdso_auxv_sysinfo_ehdr);
-    selftest::register("vdso:bench_clock_gettime_monotonic", test_vdso_bench_clock_gettime_monotonic);
+    selftest::register(
+        "vdso:bench_clock_gettime_monotonic",
+        test_vdso_bench_clock_gettime_monotonic,
+    );
     selftest::register("vdso:bench_getpid", test_vdso_bench_getpid);
     selftest::register("vdso:bench_getcpu", test_vdso_bench_getcpu);
     selftest::register("vdso:bench_clock_getres", test_vdso_bench_clock_getres);
-    selftest::register("vdso:bench_skyious_boot_ns", test_vdso_bench_skyious_boot_ns);
-    selftest::register("vdso:bench_cputime_syscall", test_vdso_bench_cputime_syscall);
+    selftest::register(
+        "vdso:bench_skyious_boot_ns",
+        test_vdso_bench_skyious_boot_ns,
+    );
+    selftest::register(
+        "vdso:bench_cputime_syscall",
+        test_vdso_bench_cputime_syscall,
+    );
     selftest::register("vdso:cputime_thread", test_vdso_cputime_thread);
     selftest::register("vdso:cputime_process", test_vdso_cputime_process);
-    selftest::register("vdso:skyious_thread_cputime", test_vdso_skyious_thread_cputime);
-    selftest::register("vdso:skyious_sched_deadline", test_vdso_skyious_sched_deadline);
+    selftest::register(
+        "vdso:skyious_thread_cputime",
+        test_vdso_skyious_thread_cputime,
+    );
+    selftest::register(
+        "vdso:skyious_sched_deadline",
+        test_vdso_skyious_sched_deadline,
+    );
     selftest::register("vdso:skyious_boot_ns", test_vdso_skyious_boot_ns);
     selftest::register("vdso:skyious_kernel_flags", test_vdso_skyious_kernel_flags);
-    selftest::register("vdso:preinit_flag_accumulation", test_vdso_preinit_flag_accumulation);
-    selftest::register("vdso:apply_kernel_flag_post_init", test_vdso_apply_kernel_flag_post_init);
+    selftest::register(
+        "vdso:preinit_flag_accumulation",
+        test_vdso_preinit_flag_accumulation,
+    );
+    selftest::register(
+        "vdso:apply_kernel_flag_post_init",
+        test_vdso_apply_kernel_flag_post_init,
+    );
     selftest::register("vdso:page_permissions", test_vdso_page_permissions);
 }

@@ -1,7 +1,7 @@
 //! Regression coverage for shared vDSO frame ownership.
 
 use crate::memory::{buddy::BuddyFrameAllocator, frame_info, paging::AddressSpace};
-use crate::vdso::{vdso_map_into, vdso_map_cpu_page_into, VDSO_PAGES};
+use crate::vdso::{vdso_map_cpu_page_into, vdso_map_into, VDSO_PAGES};
 use core::sync::atomic::Ordering;
 use x86_64::VirtAddr;
 

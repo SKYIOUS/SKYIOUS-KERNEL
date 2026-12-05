@@ -1,6 +1,6 @@
 //! vDSO page management: allocation, mapping, frame tracking, HHDM address caching.
 
-use core::sync::atomic::{AtomicPtr, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -69,9 +69,14 @@ pub(crate) static VDSO_INIT_DONE: AtomicBool = AtomicBool::new(false);
 /// Returns `'static` because frames are retained for kernel lifetime via VDSO_FRAME_REFS.
 #[inline]
 pub fn vdso_get_cpu(cpu_id: usize) -> Option<&'static VdsoData> {
-    debug_assert!(VDSO_INIT_DONE.load(Ordering::Acquire), "vdso_get_cpu called before init_vdso()");
+    debug_assert!(
+        VDSO_INIT_DONE.load(Ordering::Acquire),
+        "vdso_get_cpu called before init_vdso()"
+    );
     let ptr = VDSO_PAGES[cpu_id].load(Ordering::Acquire);
-    if ptr.is_null() { return None; }
+    if ptr.is_null() {
+        return None;
+    }
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso with Release ordering.
     // The VdsoPageInfo struct is written once and never moved.
     let info = unsafe { &*ptr };

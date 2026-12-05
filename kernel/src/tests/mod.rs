@@ -38,9 +38,9 @@ pub mod stress;
 pub mod sync_tests;
 pub mod userptr_contract;
 #[cfg(target_arch = "x86_64")]
-pub mod vdso_tests;
-#[cfg(target_arch = "x86_64")]
 pub mod vdso_frame_refs;
+#[cfg(target_arch = "x86_64")]
+pub mod vdso_tests;
 pub mod vfs_tests;
 
 /// Test function signature

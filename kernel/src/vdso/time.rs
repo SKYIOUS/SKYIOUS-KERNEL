@@ -147,7 +147,10 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
             let (rt_sec, rt_nsec, sampled_tsc) = cached_rtc_sample();
             let elapsed = tsc_now.saturating_sub(sampled_tsc);
             let ns = ((elapsed as u128 * tsc_mult as u128) >> tsc_shift) as u64;
-            let total_ns = rt_sec.saturating_mul(1_000_000_000).saturating_add(rt_nsec as u64).saturating_add(ns);
+            let total_ns = rt_sec
+                .saturating_mul(1_000_000_000)
+                .saturating_add(rt_nsec as u64)
+                .saturating_add(ns);
             let sec = total_ns / 1_000_000_000;
             let nsec = (total_ns % 1_000_000_000) as u32;
             if clock_id == crate::vdso::time::clock_id::REALTIME_COARSE {
@@ -216,7 +219,10 @@ pub fn seqlock_read_time<R>(vdso: &crate::vdso::VdsoData, mut f: impl FnMut() ->
 /// Returns None if a writer was active or a write occurred during the read.
 #[inline]
 #[allow(dead_code)]
-pub fn seqlock_read_pid_cpu<R>(vdso: &crate::vdso::VdsoData, mut f: impl FnMut() -> R) -> Option<R> {
+pub fn seqlock_read_pid_cpu<R>(
+    vdso: &crate::vdso::VdsoData,
+    mut f: impl FnMut() -> R,
+) -> Option<R> {
     seqlock_read(&vdso.pid_cpu_seq, &mut f)
 }
 

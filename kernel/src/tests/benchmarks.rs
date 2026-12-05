@@ -8,7 +8,7 @@
 
 use crate::hal::timer::{current_time_us, current_timer};
 use crate::selftest;
-use crate::vdso::{seqlock_read_time, seqlock_read_pid_cpu};
+use crate::vdso::{seqlock_read_pid_cpu, seqlock_read_time};
 use x86_64::structures::paging::{Mapper, Page, Size4KiB};
 
 // ---------------------------------------------------------------------------
@@ -468,7 +468,8 @@ fn stress_vdso_concurrent_reads() -> Result<(), &'static str> {
                 vdso.monotonic_sec.load(Ordering::Relaxed),
                 vdso.monotonic_nsec.load(Ordering::Relaxed),
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
 
         // Validate nsec range
         if nsec >= 1_000_000_000 {
@@ -529,7 +530,8 @@ fn stress_vdso_pid_cpu_reads() -> Result<(), &'static str> {
                 vdso.pid.load(Ordering::Relaxed),
                 vdso.cpu_id.load(Ordering::Relaxed),
             )
-        }).expect("seqlock read failed");
+        })
+        .expect("seqlock read failed");
 
         if pid == 0 || cpu as usize >= crate::task::scheduler::MAX_CPUS {
             return Err("invalid PID/CPU read");

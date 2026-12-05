@@ -49,12 +49,16 @@ pub fn vdso_update_time() {
     let (rt_sec, rt_nsec) = crate::vdso::time::get_cached_rtc_irq_safe();
 
     let cpu_id = crate::smp::get_cpu_id();
-    vdso_seqlock_write(cpu_id, |vdso| &vdso.seq, |vdso| {
-        vdso.monotonic_sec.store(monotonic_sec, Ordering::Release);
-        vdso.monotonic_nsec.store(monotonic_nsec, Ordering::Release);
-        vdso.realtime_sec.store(rt_sec, Ordering::Release);
-        vdso.realtime_nsec.store(rt_nsec, Ordering::Release);
-    });
+    vdso_seqlock_write(
+        cpu_id,
+        |vdso| &vdso.seq,
+        |vdso| {
+            vdso.monotonic_sec.store(monotonic_sec, Ordering::Release);
+            vdso.monotonic_nsec.store(monotonic_nsec, Ordering::Release);
+            vdso.realtime_sec.store(rt_sec, Ordering::Release);
+            vdso.realtime_nsec.store(rt_nsec, Ordering::Release);
+        },
+    );
 }
 
 /// Update vDSO PID and CPU ID for a specific CPU (called from context switch).
@@ -64,10 +68,14 @@ pub fn vdso_update_pid_cpu(pid: u64, cpu_id: u32) {
         return;
     }
 
-    vdso_seqlock_write(cpu_idx, |vdso| &vdso.pid_cpu_seq, |vdso| {
-        vdso.pid.store(pid, Ordering::Release);
-        vdso.cpu_id.store(cpu_id, Ordering::Release);
-    });
+    vdso_seqlock_write(
+        cpu_idx,
+        |vdso| &vdso.pid_cpu_seq,
+        |vdso| {
+            vdso.pid.store(pid, Ordering::Release);
+            vdso.cpu_id.store(cpu_id, Ordering::Release);
+        },
+    );
 }
 
 /// Update thread CPU time in the vDSO page for the current CPU.
@@ -103,8 +111,10 @@ pub fn vdso_update_process_info(
         if let Some(cg_id) = cgroup_id {
             vdso.process_cgroup_id.store(cg_id, Ordering::Release);
         }
-        vdso.process_namespace_flags.store(namespace_flags, Ordering::Release);
-        vdso.process_cap_effective.store(cap_effective, Ordering::Release);
+        vdso.process_namespace_flags
+            .store(namespace_flags, Ordering::Release);
+        vdso.process_cap_effective
+            .store(cap_effective, Ordering::Release);
     }
 }
 
@@ -117,11 +127,15 @@ pub fn vdso_update_tsc_base(cpu_id: u32) {
         return;
     }
 
-    vdso_seqlock_write(cpu_idx, |vdso| &vdso.pid_cpu_seq, |vdso| {
-        let (lo, hi) = crate::vdso::page::read_tsc();
-        let tsc_base = ((hi as u64) << 32) | lo as u64;
-        vdso.tsc_base.store(tsc_base, Ordering::Release);
-    });
+    vdso_seqlock_write(
+        cpu_idx,
+        |vdso| &vdso.pid_cpu_seq,
+        |vdso| {
+            let (lo, hi) = crate::vdso::page::read_tsc();
+            let tsc_base = ((hi as u64) << 32) | lo as u64;
+            vdso.tsc_base.store(tsc_base, Ordering::Release);
+        },
+    );
 }
 
 /// Update the current CPU's TSC base with a fresh TSC reading.
