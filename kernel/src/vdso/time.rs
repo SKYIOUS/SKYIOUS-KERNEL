@@ -210,7 +210,7 @@ pub fn test_realtime_sample_base() -> Result<(), &'static str> {
 /// Seqlock read helper for time fields (seq seqlock).
 /// Returns None if a writer was active or a write occurred during the read.
 #[inline]
-#[allow(dead_code)]
+#[cfg(feature = "self_test")]
 pub fn seqlock_read_time<R>(vdso: &crate::vdso::VdsoData, mut f: impl FnMut() -> R) -> Option<R> {
     seqlock_read(&vdso.seq, &mut f)
 }
@@ -218,7 +218,7 @@ pub fn seqlock_read_time<R>(vdso: &crate::vdso::VdsoData, mut f: impl FnMut() ->
 /// Seqlock read helper for PID/CPU/tsc_base fields (pid_cpu_seq seqlock).
 /// Returns None if a writer was active or a write occurred during the read.
 #[inline]
-#[allow(dead_code)]
+#[cfg(feature = "self_test")]
 pub fn seqlock_read_pid_cpu<R>(
     vdso: &crate::vdso::VdsoData,
     mut f: impl FnMut() -> R,

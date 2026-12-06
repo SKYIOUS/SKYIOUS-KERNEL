@@ -332,7 +332,6 @@ pub(crate) const TICK_MS: u64 = 10;
 /// Test-only accessors for vDSO protocol statics.
 /// Only available when `self_test` feature is enabled.
 #[cfg(feature = "self_test")]
-#[allow(dead_code)]
 pub fn vdso_test_init_done_store(v: bool) {
     VDSO_INIT_DONE.store(v, Ordering::Release);
 }

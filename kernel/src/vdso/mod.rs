@@ -40,10 +40,11 @@ pub use sync::{
     vdso_update_process_info, vdso_update_thread_cputime, vdso_update_time, vdso_update_tsc_base,
 };
 
+#[cfg(feature = "self_test")]
+pub use time::seqlock_read_pid_cpu;
+#[cfg(feature = "self_test")]
+pub use time::seqlock_read_time;
 #[allow(unused_imports)]
-pub use time::{
-    clock_id, seqlock_read_pid_cpu, seqlock_read_pid_cpu_pair, seqlock_read_time,
-    vdso_read_tsc_time, vdso_update_cached_rtc,
-};
+pub use time::{clock_id, seqlock_read_pid_cpu_pair, vdso_read_tsc_time, vdso_update_cached_rtc};
 // seqlock functions are used internally by vdso submodules
 // (not re-exported as they're internal implementation details)

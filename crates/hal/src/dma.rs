@@ -6,7 +6,7 @@
 //! See ADR-012: Shared Driver Primitives.
 //!
 //! Consolidates per-driver DMA helpers:
-//! - `phys_of` / `dma_addr`: replaces per-driver `virt_to_phys(...).unwrap()` pattern
+//! - `phys_of` / `dma_addr`: replaces per-driver unchecked `virt_to_phys(...)` results
 //! - `DmaRing<T>`: replaces virtq/TRB/command-list ring boilerplate
 //! - Drivers keep their spec logic; only address-mapping and ring mechanics move here
 
