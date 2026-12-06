@@ -343,14 +343,14 @@ jobs:
           echo "=== vDSO Implementation Checks ==="
           
           # Check vDSO page flags
-          if grep -q "USER_ACCESSIBLE.*NO_EXECUTE" kernel/src/vdso.rs; then
+          if grep -rq "USER_ACCESSIBLE.*NO_EXECUTE" kernel/src/vdso/; then
             echo "vDSO page flags: USER_ACCESSIBLE | NO_EXECUTE ✓"
           else
             echo "WARNING: vDSO page flags may not be correct"
           fi
           
           # Check kernel writes via HHDM, not copy_to_user
-          if grep -q "copy_to_user.*vdso" kernel/src/vdso.rs; then
+          if grep -rq "copy_to_user.*vdso" kernel/src/vdso/; then
             echo "ERROR: Kernel writes to vDSO via copy_to_user (should use HHDM)"
             exit 1
           else
@@ -358,14 +358,14 @@ jobs:
           fi
           
           # Check seqlock protocol
-          if grep -q "seq.*AtomicU64" kernel/src/vdso.rs && grep -q "pid_cpu_seq.*AtomicU64" kernel/src/vdso.rs; then
+          if grep -rq "seq.*AtomicU64" kernel/src/vdso/ && grep -rq "pid_cpu_seq.*AtomicU64" kernel/src/vdso/; then
             echo "Two independent seqlocks present ✓"
           else
             echo "WARNING: Missing expected seqlocks"
           fi
           
           # Check Release ordering used
-          if grep -q "Ordering::Release" kernel/src/vdso.rs; then
+          if grep -rq "Ordering::Release" kernel/src/vdso/; then
             echo "Release ordering used for writers ✓"
           else
             echo "WARNING: Release ordering not found"
