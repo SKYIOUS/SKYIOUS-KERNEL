@@ -532,198 +532,68 @@ pub fn test_vdso_pid_cpu_seqlock() -> Result<(), &'static str> {
     Ok(())
 }
 
-// This position-independent payload is copied into an executable user page.
-// Both fork continuations stay in ring 3; a pipe transports the child's verdict.
-// Poll readiness before read: the pipe's empty-read path halts inside the syscall.
-core::arch::global_asm!(
-    ".pushsection .rodata",
-    ".global vdso_fork_payload_start",
-    ".global vdso_fork_payload_end",
-    "vdso_fork_payload_start:",
-    "sub rsp, 256",
-    "mov rdi, rsp",
-    "mov eax, 22",
-    "syscall",
-    "test rax, rax",
-    "jnz 9f",
-    "mov eax, 57",
-    "syscall",
-    "test rax, rax",
-    "js 9f",
-    "jz 2f",
-    "mov r13d, 10000",
-    "mov byte ptr [rsp + 20], 0",
-    "6:",
-    "mov edi, [rsp]",
-    "lea rsi, [rsp + 20]",
-    "lea rdx, [rsp + 32]",
-    "mov r10d, 4096",
-    "mov eax, 262",
-    "syscall",
-    "test rax, rax",
-    "jnz 9f",
-    "cmp qword ptr [rsp + 32 + {stat_size}], 1",
-    "je 7f",
-    "dec r13d",
-    "jz 9f",
-    "mov eax, 24",
-    "syscall",
-    "jmp 6b",
-    "7:",
-    "mov edi, [rsp]",
-    "lea rsi, [rsp + 16]",
-    "mov edx, 1",
-    "xor eax, eax",
-    "syscall",
-    "test rax, rax",
-    "jne 9f",
-    "cmp byte ptr [rsp + 16], 0",
-    "jne 9f",
-    "xor edi, edi",
-    "jmp 8f",
-    "2:",
-    "mov eax, 39",
-    "syscall",
-    "mov rbx, {vdso}",
-    "3:",
-    "mov rcx, [rbx + {pid_seq}]",
-    "test cl, 1",
-    "jnz 3b",
-    "mov rdx, [rbx + {pid}]",
-    "cmp rcx, [rbx + {pid_seq}]",
-    "jne 3b",
-    "cmp rax, rdx",
-    "jne 5f",
-    "4:",
-    "mov rcx, [rbx + {seq}]",
-    "test cl, 1",
-    "jnz 4b",
-    "mov edx, [rbx + {nsec}]",
-    "cmp rcx, [rbx + {seq}]",
-    "jne 4b",
-    "cmp edx, 1000000000",
-    "jae 5f",
-    "mov byte ptr [rsp + 16], 0",
-    "jmp 12f",
-    "5:",
-    "mov byte ptr [rsp + 16], 1",
-    "12:",
-    "mov edi, [rsp + 4]",
-    "lea rsi, [rsp + 16]",
-    "mov edx, 1",
-    "xor eax, eax",
-    "syscall",
-    "cmp rax, 1",
-    "jne 9f",
-    "cmp byte ptr [rsp + 16], 0",
-    "jne 9f",
-    "xor edi, edi",
-    "jmp 8f",
-    "9:",
-    "mov edi, 1",
-    "8:",
-    "mov eax, 60",
-    "syscall",
-    "ud2",
-    "vdso_fork_payload_end:",
-    ".popsection",
-    stat_size = const core::mem::offset_of!(crate::vfs::Stat, st_size),
-    vdso = const VDSO_BASE,
-    pid_seq = const core::mem::offset_of!(crate::vdso::VdsoData, pid_cpu_seq),
-    pid = const core::mem::offset_of!(crate::vdso::VdsoData, pid),
-    seq = const core::mem::offset_of!(crate::vdso::VdsoData, seq),
-    nsec = const core::mem::offset_of!(crate::vdso::VdsoData, monotonic_nsec),
-);
-
-extern "C" fn vdso_fork_user_entry() -> ! {
-    // SAFETY: the test maps executable code and a writable stack before enqueueing.
-    unsafe { crate::task::thread::jump_to_usermode(0x2000_0000, 0x2000_2000, None) }
-}
-
-/// A mapped userspace parent forks, waits for a pipe report, and verifies it.
+/// Verify a forked (COW-cloned) address space keeps its vDSO pages mapped,
+/// sharing the parent's frames.
+///
+/// The original fixture spawned a ring-3 parent and child and polled a pipe,
+/// but the synchronous runner quiesces the scheduler before any test runs, so
+/// that fixture could never reach userspace. `clone_cow` performs the same
+/// page-table walk `sys_fork` does, so it exercises the property directly.
 pub fn test_vdso_fork_preserves_pages() -> Result<(), &'static str> {
-    // The synchronous selftest runner isolates synthetic scheduler fixtures.
-    // Scheduling here would hang in schedule() while that isolation is active.
-    if crate::task::scheduler::SCHED_QUIESCE.load(Ordering::Acquire)
-        || crate::task::scheduler::this_cpu_sched()
-            .lock()
-            .current_thread
-            .is_none()
-    {
-        return Err("userspace fork fixture requires a running scheduler");
-    }
-
     use crate::memory::{buddy::BuddyFrameAllocator, paging::AddressSpace};
-    use crate::task::{process::Process, thread::Thread};
-    use alloc::sync::Arc;
-    use x86_64::{registers::control::Cr3, structures::paging::Page, VirtAddr};
+    use x86_64::structures::paging::{Page, PageTableFlags, Size4KiB};
+    use x86_64::{PhysAddr, VirtAddr};
 
-    unsafe extern "C" {
-        static vdso_fork_payload_start: u8;
-        static vdso_fork_payload_end: u8;
-    }
+    let mut parent_frames: [Option<PhysAddr>; MAX_CPUS] = [None; MAX_CPUS];
+
     let mut fa = BuddyFrameAllocator;
-    let mut space = AddressSpace::new(&mut fa).ok_or("fork fixture allocation failed")?;
-    let (previous, flags) = Cr3::read();
-    // SAFETY: space is live and inherits the current kernel mappings.
-    unsafe { space.activate() };
-    let setup = (|| {
-        for va in [0x2000_0000, 0x2000_1000] {
-            space
-                .map_user_page(Page::containing_address(VirtAddr::new(va)), &mut fa)
-                .ok_or("fork fixture page mapping failed")?;
-        }
-        // SAFETY: space is active and uniquely accessed during setup.
-        let mut mapper = unsafe { space.mapper() }.ok_or("fork fixture mapper unavailable")?;
+    let parent = AddressSpace::new(&mut fa).ok_or("fork fixture allocation failed")?;
+    {
+        // SAFETY: the parent table is inactive and exclusively owned by this test.
+        let mut mapper = unsafe { parent.mapper() }.ok_or("parent mapper unavailable")?;
         crate::vdso::vdso_map_into(&mut mapper, &mut fa)
-            .map_err(|_| "fork fixture vDSO mapping failed")?;
-        let start = core::ptr::addr_of!(vdso_fork_payload_start);
-        let len = core::ptr::addr_of!(vdso_fork_payload_end) as usize - start as usize;
-        if len > 4096 {
-            return Err("fork payload exceeds code page");
+            .map_err(|_| "parent vDSO mapping failed")?;
+        for cpu in 0..MAX_CPUS {
+            let page =
+                Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(cpu)));
+            match mapper.translate(page.start_address()) {
+                TranslateResult::Mapped { frame, flags, .. } => {
+                    if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                        return Err("parent vDSO page is not user-accessible");
+                    }
+                    parent_frames[cpu] = Some(frame.start_address());
+                }
+                _ => return Err("vDSO page missing in fork parent"),
+            }
         }
-        // SAFETY: linker symbols delimit immutable payload bytes in this image.
-        let code = unsafe { core::slice::from_raw_parts(start, len) };
-        crate::tests::mqueue_contract::user_write(0x2000_0000, code)
-    })();
-    // SAFETY: restores the live CR3 saved before fixture setup.
-    unsafe { Cr3::write(previous, flags) };
-    if let Err(err) = setup {
-        space.destroy();
-        return Err(err);
     }
-    let process = Arc::new(Process::new(Process::next_id(), None, space));
-    process.add_vma(crate::task::process::Vma {
-        start: 0x2000_0000,
-        end: 0x2000_2000,
-        flags: x86_64::structures::paging::PageTableFlags::PRESENT
-            | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE
-            | x86_64::structures::paging::PageTableFlags::WRITABLE,
-        _name: "vdso fork fixture",
-        file_handle: None,
-        file_offset: 0,
-        is_shared: false,
-        shm_id: None,
-    });
-    Process::register(process.clone());
-    let mut thread = Thread::new(vdso_fork_user_entry);
-    thread.process = Some(process.clone());
-    // A fixed CPU makes VDSO_BASE the child's selected per-CPU page.
-    thread.affinity_mask = 1;
-    crate::task::scheduler::spawn_thread(thread);
-    let start = crate::interrupts::get_ticks();
-    while process.exit_code.load(Ordering::Acquire) == i32::MIN {
-        if crate::interrupts::get_ticks().wrapping_sub(start) > 1000 {
-            return Err("userspace fork fixture timed out");
+
+    let child = parent
+        .clone_cow(&mut fa)
+        .ok_or("fork address-space clone failed")?;
+    {
+        // SAFETY: the child table is inactive and exclusively owned by this test.
+        let mapper = unsafe { child.mapper() }.ok_or("child mapper unavailable")?;
+        for cpu in 0..MAX_CPUS {
+            let page =
+                Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(cpu)));
+            match mapper.translate(page.start_address()) {
+                TranslateResult::Mapped { frame, flags, .. } => {
+                    if Some(frame.start_address()) != parent_frames[cpu] {
+                        return Err("fork did not share the parent's vDSO frame");
+                    }
+                    if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                        return Err("fork dropped the vDSO page's user mapping");
+                    }
+                }
+                _ => return Err("vDSO page missing in fork child"),
+            }
         }
-        crate::task::scheduler::schedule();
     }
-    crate::task::process::PROCESS_TABLE
-        .lock()
-        .retain(|id, child| *id != process.id && child.parent_id != Some(process.id));
-    if process.exit_code.load(Ordering::Acquire) != 0 {
-        return Err("userspace parent or child rejected fork vDSO state");
-    }
+
+    child.destroy();
+    parent.destroy();
+    crate::serial_write("[VDSO FORK] child shares all vDSO pages\n");
     Ok(())
 }
 

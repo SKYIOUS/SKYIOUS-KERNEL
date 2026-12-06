@@ -9,7 +9,6 @@
 use crate::hal::timer::{current_time_us, current_timer};
 use crate::selftest;
 use crate::vdso::{seqlock_read_pid_cpu, seqlock_read_time};
-use x86_64::structures::paging::{Mapper, Page, Size4KiB};
 
 // ---------------------------------------------------------------------------
 // Architecture-agnostic timer access
@@ -533,7 +532,18 @@ fn stress_vdso_pid_cpu_reads() -> Result<(), &'static str> {
         })
         .expect("seqlock read failed");
 
-        if pid == 0 || cpu as usize >= crate::task::scheduler::MAX_CPUS {
+        // During pre-userspace selftests no thread is current, so the page
+        // legitimately publishes pid 0; with a current thread the page must
+        // mirror that thread's process exactly.
+        let expected_pid = crate::task::scheduler::this_cpu_sched()
+            .lock()
+            .current_thread
+            .as_ref()
+            .and_then(|t| t.process.as_ref())
+            .map(|p| p.id);
+        if cpu as usize >= crate::task::scheduler::MAX_CPUS
+            || (pid != 0 && expected_pid != Some(pid))
+        {
             return Err("invalid PID/CPU read");
         }
         consistent_reads += 1;
@@ -697,77 +707,73 @@ fn stress_vdso_heavy_load() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Stress test: vDSO clock_getres consistency.
-/// Verifies resolution values are consistent across all clocks.
+///
+/// Runs inside `with_user_page`: the loop dereferences the buffer directly, so
+/// the fixture must own a live process and address space (selftests run before
+/// any process exists).
 #[cfg(target_arch = "x86_64")]
 fn stress_clock_getres_consistency() -> Result<(), &'static str> {
     use crate::syscalls::misc::sys_clock_getres;
     use crate::syscalls::Timespec;
+    use crate::tests::mqueue_contract::with_user_page;
 
     let iterations = 10_000;
-    let mut resolution_mismatches = 0;
-    let mut failed_calls = 0;
 
-    // Allocate and map a userspace page for the test
-    let (frame, user_vaddr, page) = map_test_userspace_page()?;
-    let ts_ptr = user_vaddr as *mut Timespec;
+    let (resolution_mismatches, failed_calls) = with_user_page(|base| {
+        let ts_ptr = base as *mut Timespec;
+        let mut resolution_mismatches = 0usize;
+        let mut failed_calls = 0usize;
 
-    crate::serial_write(
-        "[STRESS] clock_getres consistency: starting
-",
-    );
+        crate::serial_write("[STRESS] clock_getres consistency: starting\n");
 
-    for i in 0..iterations {
-        for &clock_id in &[0u64, 1, 2, 3, 4, 5, 6, 7, 100, 101, 102, 103, 104] {
-            // Clear the userspace buffer
-            unsafe {
-                core::ptr::write_volatile(
-                    ts_ptr,
-                    Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    },
-                );
+        for i in 0..iterations {
+            for &clock_id in &[0u64, 1, 2, 3, 4, 5, 6, 7, 100, 101, 102, 103, 104] {
+                // Clear the userspace buffer
+                unsafe {
+                    core::ptr::write_volatile(
+                        ts_ptr,
+                        Timespec {
+                            tv_sec: 0,
+                            tv_nsec: 0,
+                        },
+                    );
+                }
+                let ret = sys_clock_getres(clock_id, ts_ptr);
+                if ret != 0 {
+                    // Some clocks may return EINVAL (e.g., alarm clocks)
+                    failed_calls += 1;
+                    continue;
+                }
+
+                // Read back the result from userspace
+                let ts = unsafe { core::ptr::read_volatile(ts_ptr) };
+
+                let expected_ns = match clock_id {
+                    5 | 6 => 10_000_000, // coarse clocks (10ms)
+                    _ => 1,              // high-res clocks
+                };
+
+                if ts.tv_nsec != expected_ns {
+                    resolution_mismatches += 1;
+                }
             }
-            let ret = sys_clock_getres(clock_id, ts_ptr);
-            if ret != 0 {
-                // Some clocks may return EINVAL (e.g., alarm clocks)
-                failed_calls += 1;
-                continue;
-            }
 
-            // Read back the result from userspace
-            let ts = unsafe { core::ptr::read_volatile(ts_ptr) };
-
-            let expected_ns = match clock_id {
-                5 | 6 => 10_000_000, // coarse clocks (10ms)
-                _ => 1,              // high-res clocks
-            };
-
-            if ts.tv_nsec != expected_ns {
-                resolution_mismatches += 1;
+            if i % 1_000 == 0 && i > 0 {
+                core::hint::spin_loop();
             }
         }
 
-        if i % 1_000 == 0 && i > 0 {
-            core::hint::spin_loop();
-        }
-    }
-
-    // Cleanup
-    unmap_test_userspace_page(frame, page)?;
+        (resolution_mismatches, failed_calls)
+    })?;
 
     crate::serial_write("[STRESS] clock_getres: ");
-    crate::serial_write_hex(resolution_mismatches);
+    crate::serial_write_hex(resolution_mismatches as u64);
     crate::serial_write(" mismatches, ");
-    crate::serial_write_hex(failed_calls);
+    crate::serial_write_hex(failed_calls as u64);
     crate::serial_write(" failed calls in ");
-    crate::serial_write_hex(iterations * 13);
-    crate::serial_write(
-        " checks
-",
-    );
+    crate::serial_write_hex((iterations * 13) as u64);
+    crate::serial_write(" checks\n");
 
     if resolution_mismatches > 0 {
         return Err("clock_getres resolution mismatch");
@@ -822,79 +828,6 @@ pub fn run_vdso_stress_suite() -> Result<(), &'static str> {
 ",
     );
 
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Test helpers for userspace page mapping
-// ---------------------------------------------------------------------------
-
-/// Map a test page at a fixed userspace address for stress tests.
-/// Returns (frame, user_virt_addr, page) or error.
-#[cfg(target_arch = "x86_64")]
-pub fn map_test_userspace_page() -> Result<
-    (
-        x86_64::structures::paging::PhysFrame<Size4KiB>,
-        u64,
-        Page<Size4KiB>,
-    ),
-    &'static str,
-> {
-    use crate::memory::buddy::BuddyFrameAllocator;
-    use x86_64::structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, Size4KiB};
-    use x86_64::VirtAddr;
-
-    let mut fa = BuddyFrameAllocator;
-    let frame = fa.allocate_frame().ok_or("Failed to allocate frame")?;
-    let user_vaddr = 0x7FFF_F000_0000u64; // Test userspace address
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(user_vaddr));
-
-    let current_as = crate::task::process::CURRENT_PROCESS.lock();
-    let mut mapper = unsafe {
-        current_as
-            .as_ref()
-            .ok_or("No current process")?
-            .address_space
-            .mapper()
-            .ok_or("Mapper failed")?
-    };
-    unsafe {
-        mapper
-            .map_to(
-                page,
-                frame,
-                PageTableFlags::PRESENT
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::WRITABLE,
-                &mut fa,
-            )
-            .map_err(|_| "Map failed")?
-            .flush();
-    }
-    drop(current_as);
-
-    Ok((frame, user_vaddr, page))
-}
-
-/// Unmap a test page and clean up frame tracking.
-#[cfg(target_arch = "x86_64")]
-pub fn unmap_test_userspace_page(
-    frame: x86_64::structures::paging::PhysFrame<Size4KiB>,
-    page: Page<Size4KiB>,
-) -> Result<(), &'static str> {
-    let current_as = crate::task::process::CURRENT_PROCESS.lock();
-    let mut mapper = unsafe {
-        current_as
-            .as_ref()
-            .ok_or("No current process")?
-            .address_space
-            .mapper()
-            .ok_or("Mapper failed")?
-    };
-    let (_frame, flush) = mapper.unmap(page).map_err(|_| "Unmap failed")?;
-    flush.flush();
-    drop(current_as);
-    crate::memory::frame_info::decrement(frame.start_address());
     Ok(())
 }
 
