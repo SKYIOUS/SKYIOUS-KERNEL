@@ -35,22 +35,25 @@ pub fn init(max_phys: u64) {
     });
 }
 
-/// Internal increment function using frame ID.
+/// Internal increment function. `frame` is a page-frame number (physical
+/// address >> 12) — already converted by the public wrappers, so index it
+/// directly. Shifting again here collapsed every 16 MiB region onto one
+/// counter, corrupting refcounts for all mappings.
 fn increment_inner(frame: FrameId) {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = (frame >> 12) as usize;
+        let i = frame as usize;
         if i < tbl.counts.len() {
             tbl.counts[i].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Internal decrement function using frame ID.
+/// Internal decrement function using frame ID (page-frame number).
 fn decrement_inner(frame: FrameId) -> u16 {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = (frame >> 12) as usize;
+        let i = frame as usize;
         if i < tbl.counts.len() {
             let prev = tbl.counts[i].fetch_sub(1, Ordering::SeqCst);
             if prev == 1 {
@@ -63,11 +66,11 @@ fn decrement_inner(frame: FrameId) -> u16 {
     0
 }
 
-/// Internal count function using frame ID.
+/// Internal count function using frame ID (page-frame number).
 fn count_inner(frame: FrameId) -> u16 {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = (frame >> 12) as usize;
+        let i = frame as usize;
         if i < tbl.counts.len() {
             return tbl.counts[i].load(Ordering::Relaxed);
         }
