@@ -49,7 +49,7 @@ pub fn get_ticks() -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 pub mod audio;
-#[cfg(target_arch = "x86_64")]
+// block is portable: trait + registry use alloc/lazy_static/vahi-hal only
 #[allow(dead_code)]
 pub mod block;
 #[cfg(target_arch = "x86_64")]
@@ -57,8 +57,8 @@ pub mod gpu; // virtio_gpu uses x86_64 graphics/serial
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 pub mod graphics;
-#[cfg(target_arch = "x86_64")]
-pub mod input; // uses lazy_static, crossbeam_queue
+// input is portable: event queues use crossbeam_queue/lazy_static only
+pub mod input;
 #[cfg(target_arch = "x86_64")]
 pub mod mouse; // PS/2 port I/O
 #[cfg(target_arch = "x86_64")]

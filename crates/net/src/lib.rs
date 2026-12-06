@@ -192,6 +192,7 @@ use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::Socket;
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+#[cfg(target_arch = "x86_64")]
 use vahi_drivers::net::{NicDevice, NIC};
 
 lazy_static! {
@@ -214,7 +215,9 @@ fn mac_to_eui64(mac: &[u8; 6]) -> [u8; 8] {
 }
 
 pub fn init() {
+    #[cfg(target_arch = "x86_64")]
     let nic_lock = NIC.lock();
+    #[cfg(target_arch = "x86_64")]
     if let Some(ref nic) = *nic_lock {
         let mac = nic.mac_address();
         let eth_addr = EthernetAddress(mac);
@@ -283,9 +286,12 @@ pub fn poll() {
     let mut sockets = SOCKETS.lock();
     let mut iface_lock = NETWORK_INTERFACE.lock();
     if let Some(ref mut iface) = *iface_lock {
+        #[cfg(target_arch = "x86_64")]
         let nic_lock = NIC.lock();
+        #[cfg(target_arch = "x86_64")]
         let now = Instant::from_millis((crate::get_ticks() * 10) as i64);
 
+        #[cfg(target_arch = "x86_64")]
         if let Some(ref nic) = *nic_lock {
             match nic {
                 NicDevice::E1000(device) => {

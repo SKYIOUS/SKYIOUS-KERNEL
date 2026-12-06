@@ -521,6 +521,13 @@ fn rdtsc() -> u64 {
     (hi as u64) << 32 | lo as u64
 }
 
+// shortcut: no arch timer wired on non-x86_64; returns 0 so benchmark_read
+// reports Err — upgrade when an arch-generic counter is available
+#[cfg(not(target_arch = "x86_64"))]
+fn rdtsc() -> u64 {
+    0
+}
+
 pub fn mount(device: Arc<Mutex<dyn BlockDevice>>) -> Result<Arc<Ext4FileSystemHandle>, ()> {
     let raw_fs = Ext4FileSystem::new(device)?;
     Ok(Arc::new(Ext4FileSystemHandle { fs: raw_fs }))

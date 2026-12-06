@@ -223,6 +223,7 @@ impl CtlFs {
                     alloc::format!("{} pages ({} MB)\n", total, total * 4 / 1024).into_bytes()
                 }),
             );
+            #[cfg(target_arch = "x86_64")]
             add_child(
                 &mem_dir,
                 "free",
@@ -233,6 +234,13 @@ impl CtlFs {
                     alloc::format!("{} pages\n", free).into_bytes()
                 }),
             );
+            #[cfg(not(target_arch = "x86_64"))]
+            add_child(
+                &mem_dir,
+                "free",
+                file_fn(|| Vec::from("unavailable (no buddy allocator)\n")),
+            );
+            #[cfg(target_arch = "x86_64")]
             add_child(
                 &mem_dir,
                 "used",
@@ -248,6 +256,12 @@ impl CtlFs {
                     )
                     .into_bytes()
                 }),
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            add_child(
+                &mem_dir,
+                "used",
+                file_fn(|| Vec::from("unavailable (no buddy allocator)\n")),
             );
             add_child(
                 &mem_dir,
@@ -276,6 +290,7 @@ impl CtlFs {
                         Vec::from("(no interface)\n")
                     }),
                 );
+                #[cfg(target_arch = "x86_64")]
                 add_child(
                     &eth0,
                     "hwaddr",
@@ -297,6 +312,8 @@ impl CtlFs {
                         Vec::from("(no NIC)\n")
                     }),
                 );
+                #[cfg(not(target_arch = "x86_64"))]
+                add_child(&eth0, "hwaddr", file_fn(|| Vec::from("(no NIC)\n")));
                 add_child(&eth0, "rx", file_fn(|| Vec::from("0 bytes\n")));
                 add_child(&eth0, "tx", file_fn(|| Vec::from("0 bytes\n")));
                 add_child(
