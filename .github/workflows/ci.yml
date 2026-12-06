@@ -192,18 +192,19 @@ jobs:
         with:
           path: /tmp/limine-binary
           key: limine-${{ hashFiles('builder/build_limine_image.py') }}
-      # Build release + self_test kernel (for selftest suite)
-      - name: Build kernel (release, self_test)
-        working-directory: kernel
-        run: cargo build --release --target x86_64-unknown-none --features "self_test,smp,net,ext4,iommu" --locked
-      # Build release + production kernel (for boot regression)
+      # Both kernels write target/.../vahi_kernel; build production first and
+      # package its image before the self_test build overwrites the binary
+      # (otherwise t00_selftest.bin ships a kernel with no TAP suite).
       - name: Build kernel (release, production)
         working-directory: kernel
         run: cargo build --release --target x86_64-unknown-none --locked
-      - name: Build boot image (self_test)
-        run: python3 builder/build_limine_image.py --kernel target/x86_64-unknown-none/release/vahi_kernel --initrd kernel/initrd.tar --output t00_selftest.bin
       - name: Build boot image (production)
         run: python3 builder/build_limine_image.py --kernel target/x86_64-unknown-none/release/vahi_kernel --initrd kernel/initrd.tar --output t00_normal.bin
+      - name: Build kernel (release, self_test)
+        working-directory: kernel
+        run: cargo build --release --target x86_64-unknown-none --features "self_test,smp,net,ext4,iommu" --locked
+      - name: Build boot image (self_test)
+        run: python3 builder/build_limine_image.py --kernel target/x86_64-unknown-none/release/vahi_kernel --initrd kernel/initrd.tar --output t00_selftest.bin
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -225,7 +226,9 @@ jobs:
   qemu-selftest:
     name: QEMU Self-Test Suite
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Must exceed run_qemu_tests.py --timeout 2400 so the runner, not the job
+    # cancellation, reports the verdict.
+    timeout-minutes: 45
     needs: [build-kernel]
     steps:
       - uses: actions/checkout@v4
