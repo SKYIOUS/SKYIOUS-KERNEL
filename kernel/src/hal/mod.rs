@@ -7,5 +7,6 @@ pub use vahi_hal::irq;
 pub use vahi_hal::platform;
 pub use vahi_hal::timer;
 
+pub mod cpu;
 pub mod dma;
 pub mod exec_mem;

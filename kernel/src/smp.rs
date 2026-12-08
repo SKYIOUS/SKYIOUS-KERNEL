@@ -378,7 +378,7 @@ pub fn init() {
     );
 }
 
-#[cfg(feature = "smp")]
+#[cfg(all(feature = "smp", target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn ap_kernel_entry() -> ! {
     crate::serial_write("[AP] ap_kernel_entry\n");

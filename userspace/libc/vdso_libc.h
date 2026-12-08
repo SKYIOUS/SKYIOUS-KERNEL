@@ -16,6 +16,14 @@
 
 #include <stdint.h>
 
+/* auxv types (normally from elf.h) */
+typedef struct {
+    uint64_t a_type;
+    union {
+        uint64_t a_val;
+    } a_un;
+} Elf64_auxv_t;
+
 /* Type definitions for standalone compilation */
 struct timespec {
     long tv_sec;
@@ -23,6 +31,41 @@ struct timespec {
 };
 
 /* vDSO data structure (matches kernel's VdsoData) - internal, not exposed */
+/* Per-process vDSO base is discovered via AT_SYSINFO_EHDR auxv entry */
+
+struct vdso_data {
+    volatile uint64_t seq;
+    volatile uint64_t monotonic_sec;
+    volatile uint32_t monotonic_nsec;
+    uint32_t _pad1;
+    volatile uint64_t realtime_sec;
+    volatile uint32_t realtime_nsec;
+    uint32_t _pad2;
+    volatile uint64_t tsc_freq_hz;
+    uint32_t tsc_mult;
+    uint32_t tsc_shift;
+    volatile uint64_t tsc_base;
+    volatile uint64_t tsc_base_origin;
+    volatile uint64_t pid_cpu_seq;
+    volatile uint64_t pid;
+    volatile uint32_t cpu_id;
+    uint32_t _pad3;
+    volatile uint64_t thread_cputime_ns;
+    struct {
+        uint8_t has_avx2;
+        uint8_t has_nvme;
+        uint8_t has_xhci;
+        uint8_t has_virtio_gpu;
+        uint16_t net_stack_version;
+        uint16_t fs_features;
+        uint32_t _pad;
+    } kernel_flags;
+    volatile uint64_t process_cgroup_id;
+    volatile uint64_t process_namespace_flags;
+    volatile uint64_t process_cap_effective;
+    volatile uint32_t vdso_abi_version;
+    uint32_t _pad4;
+};
 
 /* Architecture-specific timer source */
 enum vdso_timer_source {
@@ -31,8 +74,6 @@ enum vdso_timer_source {
     VDSO_TIMER_RISCV,    /* riscv64 `time` CSR / CLINT mtime */
 };
 
-/* Fixed vDSO constants (from kernel) */
-#define VDSO_BASE       0x00007FFFFFFC0000ULL
 #define MAX_CPUS        8
 #define PAGE_SIZE       4096
 
@@ -54,11 +95,17 @@ enum vdso_timer_source {
 #define CLOCK_SKYIOUS_PROCESS_INFO  104
 #define CLOCK_SKYIOUS_VDSO_VERSION  105
 
+/* Auxiliary vector types */
+#define AT_SYSINFO_EHDR    33
+#define AT_RANDOM          25
+#define AT_NULL            0
+
 /* Syscall numbers (x86_64 Linux-compatible) */
 #define SYS_clock_gettime   228
 #define SYS_getpid          39
 #define SYS_getcpu          309
 #define SYS_clock_getres    229
+#define SYS_write           1
 
 /* ============================================================
  * Function declarations (implementations in vdso_libc.c)

@@ -56,6 +56,9 @@ _Static_assert(offsetof(struct vdso_data, vdso_abi_version) == 0x090, "vDSO vers
 #define MAX_CPUS        8
 #define PAGE_SIZE       4096
 
+/* Per-process vDSO base (discovered via auxv AT_SYSINFO_EHDR) */
+static uint64_t vdso_base = 0;
+
 /* Clock IDs (Linux-compatible + SKYIOUS extensions) */
 #define CLOCK_REALTIME              0
 #define CLOCK_MONOTONIC             1
@@ -72,12 +75,14 @@ _Static_assert(offsetof(struct vdso_data, vdso_abi_version) == 0x090, "vDSO vers
 #define CLOCK_SKYIOUS_BOOT_NS       102
 #define CLOCK_SKYIOUS_KERNEL_FLAGS  103
 #define CLOCK_SKYIOUS_PROCESS_INFO  104
+#define CLOCK_SKYIOUS_VDSO_VERSION  105
 
 /* Syscall numbers (x86_64 Linux-compatible) */
 #define SYS_clock_gettime   228
 #define SYS_getpid          39
 #define SYS_getcpu          309
 #define SYS_clock_getres    229
+#define SYS_write           1
 
 /* ============================================================
  * Internal vDSO access helpers
@@ -89,7 +94,6 @@ static int vdso_logged_fallback = 0;
 static inline void vdso_log_once(const char *msg) {
     if (!__atomic_load_n(&vdso_logged_fallback, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&vdso_logged_fallback, 1, __ATOMIC_RELEASE);
-        /* Write to serial via syscall */
         size_t len = 0;
         while (msg[len]) len++;
         register long syscall_nr __asm__("rax") = 1; /* SYS_write */
@@ -100,32 +104,46 @@ static inline void vdso_log_once(const char *msg) {
     }
 }
 
+/* Initialize vDSO base from auxv AT_SYSINFO_EHDR */
+static inline void vdso_init_base(void) {
+    if (vdso_base != 0) return;
 
-static inline const struct vdso_data *vdso_page_current(void) {
+    extern char **environ;
+    char **env = environ;
+    while (*env) env++;
+    env++; /* skip NULL terminator */
+    Elf64_auxv_t *auxv = (Elf64_auxv_t *)env;
+    while (auxv->a_type != AT_NULL) {
+        if (auxv->a_type == AT_SYSINFO_EHDR) {
+            vdso_base = auxv->a_un.a_val;
+            break;
+        }
+        auxv++;
+    }
+}
+
+/* Get current CPU's vDSO page, with CPU ID returned via output parameter */
+static inline const struct vdso_data *vdso_page_current(unsigned *out_cpu) {
+    vdso_init_base();
+    if (vdso_base == 0) return NULL;
+
     unsigned cpu = 0, node = 0;
     long ret;
-    /* getcpu syscall (309): kernel writes CPU to *cpu and node to *node.
-     * We pass pointers to local variables, not the values themselves. */
     __asm__ volatile("syscall"
         : "=a"(ret)
         : "a"(309), "D"(&cpu), "S"(&node), "d"(0), "r"(0)
         : "rcx", "r11", "memory");
-    if (ret != 0) {
-        return NULL; /* getcpu syscall failed */
-    }
-    const struct vdso_data *vdso = (const struct vdso_data *)(VDSO_BASE + cpu * 4096);
-    /* Check kernel-provided availability contract: seq must be even and tsc_freq_hz non-zero */
+    if (ret != 0) return NULL;
+
+    const struct vdso_data *vdso = (const struct vdso_data *)(vdso_base + cpu * 4096);
     uint64_t seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
     uint64_t freq = __atomic_load_n(&vdso->tsc_freq_hz, __ATOMIC_ACQUIRE);
-    if (freq == 0 || (seq & 1)) {
-        return NULL;
-    }
-    /* Validate CPU identity: the vDSO page's cpu_id must match the CPU we got from getcpu.
-     * This ensures the thread hasn't migrated to another CPU between getcpu and page access. */
+    if (freq == 0 || (seq & 1)) return NULL;
+
     uint32_t vdso_cpu = __atomic_load_n(&vdso->cpu_id, __ATOMIC_ACQUIRE);
-    if (vdso_cpu != cpu) {
-        return NULL; /* Migration detected; caller should retry or fall back to syscall */
-    }
+    if (vdso_cpu != cpu) return NULL; /* Migration detected */
+
+    if (out_cpu) *out_cpu = cpu;
     return vdso;
 }
 
@@ -186,6 +204,61 @@ static inline uint64_t vdso_delta_to_ns(const struct vdso_data *vdso, uint64_t d
 #endif
 }
 
+/* Generic seqlock-protected read */
+static inline int vdso_read_seqlock(const struct vdso_data *vdso,
+                                    const volatile uint64_t *seq_ptr,
+                                    void (*read_fn)(const struct vdso_data *, void *),
+                                    void *out) {
+    uint64_t seq;
+    do {
+        seq = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+        if (seq & 1) continue;
+        read_fn(vdso, out);
+    } while (seq != __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE) || (seq & 1));
+    return 0;
+}
+
+/* Generic seqlock-protected read with CPU identity validation.
+ * Validates CPU identity within the retry loop to ensure the thread
+ * hasn't migrated during the read. If migration is detected, returns
+ * -1 to indicate the caller should retry with a new vDSO page. */
+static inline int vdso_read_seqlock_cpu(const struct vdso_data *vdso,
+                                         const volatile uint64_t *seq_ptr,
+                                         void (*read_fn)(const struct vdso_data *, void *),
+                                         void *out,
+                                         unsigned expected_cpu) {
+    uint64_t seq;
+    do {
+        seq = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+        if (seq & 1) continue;
+        read_fn(vdso, out);
+        /* Validate CPU identity within the retry loop */
+        if (__atomic_load_n(&vdso->cpu_id, __ATOMIC_ACQUIRE) != expected_cpu) {
+            return -1; /* Migration detected */
+        }
+    } while (seq != __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE) || (seq & 1));
+    return 0;
+}
+
+/* Read helpers for specific fields */
+static inline void vdso_read_monotonic(const struct vdso_data *v, void *out) {
+    struct timespec *ts = (struct timespec *)out;
+    ts->tv_sec = (long)__atomic_load_n(&v->monotonic_sec, __ATOMIC_RELAXED);
+    ts->tv_nsec = (long)__atomic_load_n(&v->monotonic_nsec, __ATOMIC_RELAXED);
+}
+
+static inline void vdso_read_realtime(const struct vdso_data *v, void *out) {
+    struct timespec *ts = (struct timespec *)out;
+    ts->tv_sec = (long)__atomic_load_n(&v->realtime_sec, __ATOMIC_RELAXED);
+    ts->tv_nsec = (long)__atomic_load_n(&v->realtime_nsec, __ATOMIC_RELAXED);
+}
+
+static inline void vdso_read_pid_cpu(const struct vdso_data *v, void *out) {
+    long *out_arr = (long *)out;
+    out_arr[0] = (long)__atomic_load_n(&v->pid, __ATOMIC_RELAXED);
+    out_arr[1] = (long)__atomic_load_n(&v->cpu_id, __ATOMIC_RELAXED);
+}
+
 /* ============================================================
  * vDSO Primary ABI: clock_gettime
  * ============================================================ */
@@ -193,190 +266,99 @@ static inline uint64_t vdso_delta_to_ns(const struct vdso_data *vdso, uint64_t d
 int clock_gettime(int clock_id, struct timespec *tp) {
     if (!tp) return -1; /* EFAULT */
 
-    const struct vdso_data *vdso = vdso_page_current();
+    unsigned cpu = 0;
+    const struct vdso_data *vdso = vdso_page_current(&cpu);
     if (!vdso) goto fallback;
 
     uint64_t freq = vdso_get_timer_freq(vdso);
     if (freq == 0) goto fallback;
 
     switch (clock_id) {
-        case 1: /* CLOCK_MONOTONIC */ {
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                sec = (long)__atomic_load_n(&vdso->monotonic_sec, __ATOMIC_RELAXED);
-                nsec = (long)__atomic_load_n(&vdso->monotonic_nsec, __ATOMIC_RELAXED);
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
+        case 1: /* CLOCK_MONOTONIC */
+            if (vdso_read_seqlock_cpu(vdso, &vdso->seq, vdso_read_monotonic, tp, cpu)) goto fallback;
             return 0;
-        }
 
-        case 0: /* CLOCK_REALTIME */ {
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                sec = (long)__atomic_load_n(&vdso->realtime_sec, __ATOMIC_RELAXED);
-                nsec = (long)__atomic_load_n(&vdso->realtime_nsec, __ATOMIC_RELAXED);
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
+        case 0: /* CLOCK_REALTIME */
+            if (vdso_read_seqlock_cpu(vdso, &vdso->seq, vdso_read_realtime, tp, cpu)) goto fallback;
             return 0;
-        }
 
-        case 4: /* CLOCK_MONOTONIC_RAW */ {
+        case 4: /* CLOCK_MONOTONIC_RAW */
+        case 7: /* CLOCK_BOOTTIME */
             /* Fall back to TSC-based time for raw/boottime */
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                long sec_val = (long)__atomic_load_n(&vdso->monotonic_sec, __ATOMIC_RELAXED);
-                long nsec_val = (long)__atomic_load_n(&vdso->monotonic_nsec, __ATOMIC_RELAXED);
-                sec = sec_val;
-                nsec = nsec_val;
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
+            if (vdso_read_seqlock_cpu(vdso, &vdso->seq, vdso_read_monotonic, tp, cpu)) goto fallback;
             return 0;
-        }
 
-        case 7: /* CLOCK_BOOTTIME */ {
-            /* Fall back to TSC-based time for raw/boottime */
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                long sec_val = (long)__atomic_load_n(&vdso->monotonic_sec, __ATOMIC_RELAXED);
-                long nsec_val = (long)__atomic_load_n(&vdso->monotonic_nsec, __ATOMIC_RELAXED);
-                sec = sec_val;
-                nsec = nsec_val;
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
-            return 0;
-        }
-
-        case 2: /* CLOCK_PROCESS_CPUTIME_ID */ {
-            /* Process CPU time is not exposed via vDSO (only thread CPU time is).
-             * Fall back to syscall to get process-wide CPU time. */
+        case 2: /* CLOCK_PROCESS_CPUTIME_ID */
+        case 3: /* CLOCK_THREAD_CPUTIME_ID */
+        case 100: /* CLOCK_SKYIOUS_THREAD_CPUTIME */
+        case 101: /* CLOCK_SKYIOUS_SCHED_DEADLINE */
             goto fallback;
-        }
 
-        case 3: /* CLOCK_THREAD_CPUTIME_ID */ {
-            /* Thread CPU time via vDSO omits the current running slice.
-             * Fall back to syscall for accurate process-wide CPU time. */
-            goto fallback;
-        }
-
-        case 100: /* CLOCK_SKYIOUS_THREAD_CPUTIME */ {
-            /* SKYIOUS-native: thread CPU time via vDSO omits current running slice.
-             * Fall back to syscall for accurate value including current slice. */
-            goto fallback;
-        }
-
-        case 101: /* CLOCK_SKYIOUS_SCHED_DEADLINE */ {
-            /* SKYIOUS-native: scheduler deadline info via vDSO.
-             * Not exposed via vDSO fast path; use syscall fallback. */
-            goto fallback;
-        }
-
-        case 102: /* CLOCK_SKYIOUS_BOOT_NS */ {
+        case 102: /* CLOCK_SKYIOUS_BOOT_NS */
             /* SKYIOUS-native: raw TSC nanoseconds since boot.
              * Uses tsc_base_origin (preserved across TSC syncs) to maintain
              * boot-relative time across TSC base rewrites. */
-            uint64_t freq = __atomic_load_n(&vdso->tsc_freq_hz, __ATOMIC_ACQUIRE);
-            if (freq == 0) goto fallback;
+            {
+                uint64_t freq = __atomic_load_n(&vdso->tsc_freq_hz, __ATOMIC_ACQUIRE);
+                if (freq == 0) goto fallback;
 
 #if defined(__x86_64__)
-            uint32_t mult = vdso->tsc_mult;
-            uint32_t shift = vdso->tsc_shift;
-            uint64_t base = __atomic_load_n(&vdso->tsc_base_origin, __ATOMIC_ACQUIRE);
-            uint64_t now = vdso_read_timer();
-            uint64_t delta = now - base;
-            uint64_t ns = ((__uint128_t)delta * mult) >> shift;
-            tp->tv_sec = ns / 1000000000;
-            tp->tv_nsec = ns % 1000000000;
-            return 0;
+                uint32_t mult = vdso->tsc_mult;
+                uint32_t shift = vdso->tsc_shift;
+                uint64_t base = __atomic_load_n(&vdso->tsc_base_origin, __ATOMIC_ACQUIRE);
+                uint64_t now = vdso_read_timer();
+                uint64_t delta = now - base;
+                uint64_t ns = ((__uint128_t)delta * mult) >> shift;
+                tp->tv_sec = ns / 1000000000;
+                tp->tv_nsec = ns % 1000000000;
+                return 0;
 #else
-            uint64_t freq_val = vdso->tsc_freq_hz;
-            if (freq_val == 0) goto fallback;
-            uint64_t base = __atomic_load_n(&vdso->tsc_base_origin, __ATOMIC_ACQUIRE);
-            uint64_t now = vdso_read_timer();
-            uint64_t delta = now - base;
-            uint64_t ns = (delta * 1000000000ULL) / freq_val;
-            tp->tv_sec = ns / 1000000000;
-            tp->tv_nsec = ns % 1000000000;
-            return 0;
+                uint64_t base = __atomic_load_n(&vdso->tsc_base_origin, __ATOMIC_ACQUIRE);
+                uint64_t now = vdso_read_timer();
+                uint64_t delta = now - base;
+                uint64_t ns = (delta * 1000000000ULL) / freq;
+                tp->tv_sec = ns / 1000000000;
+                tp->tv_nsec = ns % 1000000000;
+                return 0;
 #endif
-        }
+            }
 
-        case 103: /* CLOCK_SKYIOUS_KERNEL_FLAGS */ {
-            /* SKYIOUS-native: kernel feature flags */
-            uint64_t flags = __atomic_load_n(&vdso->kernel_flags, __ATOMIC_ACQUIRE);
-            tp->tv_sec = (long)(flags & 0xFFFFFFFF);
-            tp->tv_nsec = (long)(flags >> 32);
-            return 0;
-        }
+        case 103: /* CLOCK_SKYIOUS_KERNEL_FLAGS */
+            {
+                uint64_t sec = vdso->kernel_flags & 0xF; /* low 4 bits: has_avx2, has_nvme, has_xhci, has_virtio_gpu */
+                uint32_t nsec = (uint32_t)(vdso->kernel_flags >> 4);
+                tp->tv_sec = (long)sec;
+                tp->tv_nsec = (long)nsec;
+                return 0;
+            }
 
-        case 104: /* CLOCK_SKYIOUS_PROCESS_INFO */ {
-            /* SKYIOUS-native: per-process info
-             * tv_sec = cgroup_id (low 32 bits)
-             * tv_nsec = namespace_flags (low 32 bits) | (cap_effective << 32) */
-            uint64_t cgroup_id = __atomic_load_n(&vdso->process_cgroup_id, __ATOMIC_ACQUIRE);
-            uint64_t ns_flags = __atomic_load_n(&vdso->process_namespace_flags, __ATOMIC_ACQUIRE);
-            uint64_t cap_eff = __atomic_load_n(&vdso->process_cap_effective, __ATOMIC_ACQUIRE);
-            tp->tv_sec = (long)(cgroup_id & 0xFFFFFFFF);
-            tp->tv_nsec = (long)((ns_flags & 0xFFFFFFFF) | ((cap_eff & 0xFFFFFFFF) << 32));
-            return 0;
-        }
-        
-        case 105: /* CLOCK_SKYIOUS_VDSO_VERSION */ {
-            /* SKYIOUS-native: vDSO ABI version (monotonic integer) */
-            uint32_t version = (uint32_t)__atomic_load_n(&vdso->vdso_abi_version, __ATOMIC_ACQUIRE);
-            tp->tv_sec = (long)version;
-            tp->tv_nsec = 0;
-            return 0;
-        }
-        
-        case 5: /* CLOCK_REALTIME_COARSE */ {
-            /* Coarse clocks: 10ms resolution - read tick-based fields directly (no seqlock needed) */
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                sec = (long)__atomic_load_n(&vdso->realtime_sec, __ATOMIC_RELAXED);
-                nsec = (long)__atomic_load_n(&vdso->realtime_nsec, __ATOMIC_RELAXED);
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            /* Round to 10ms resolution */
-            nsec = (nsec / 10000000) * 10000000;
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
-            return 0;
-        }
+        case 104: /* CLOCK_SKYIOUS_PROCESS_INFO */
+            {
+                uint64_t cgroup_id = __atomic_load_n(&vdso->process_cgroup_id, __ATOMIC_ACQUIRE);
+                uint64_t ns_flags = __atomic_load_n(&vdso->process_namespace_flags, __ATOMIC_ACQUIRE);
+                uint64_t cap_eff = __atomic_load_n(&vdso->process_cap_effective, __ATOMIC_ACQUIRE);
+                tp->tv_sec = (long)(cgroup_id & 0xFFFFFFFF);
+                tp->tv_nsec = (long)((ns_flags & 0xFFFFFFFF) | ((cap_eff & 0xFFFFFFFF) << 32));
+                return 0;
+            }
 
-        case 6: /* CLOCK_MONOTONIC_COARSE */ {
-            /* Coarse clocks: 10ms resolution - read tick-based fields directly (no seqlock needed) */
-            uint64_t seq;
-            long sec, nsec;
-            do {
-                seq = __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE);
-                if (seq & 1) continue;
-                sec = (long)__atomic_load_n(&vdso->monotonic_sec, __ATOMIC_RELAXED);
-                nsec = (long)__atomic_load_n(&vdso->monotonic_nsec, __ATOMIC_RELAXED);
-            } while (seq != __atomic_load_n(&vdso->seq, __ATOMIC_ACQUIRE) || (seq & 1));
-            /* Round to 10ms resolution */
-            nsec = (nsec / 10000000) * 10000000;
-            tp->tv_sec = sec;
-            tp->tv_nsec = nsec;
+        case 105: /* CLOCK_SKYIOUS_VDSO_VERSION */
+            {
+                uint32_t version = (uint32_t)__atomic_load_n(&vdso->vdso_abi_version, __ATOMIC_ACQUIRE);
+                tp->tv_sec = (long)version;
+                tp->tv_nsec = 0;
+                return 0;
+            }
+
+        case 5: /* CLOCK_REALTIME_COARSE */
+            if (vdso_read_seqlock_cpu(vdso, &vdso->seq, vdso_read_realtime, tp, cpu)) goto fallback;
+            tp->tv_nsec = (tp->tv_nsec / 10000000) * 10000000;
             return 0;
-        }
+
+        case 6: /* CLOCK_MONOTONIC_COARSE */
+            if (vdso_read_seqlock_cpu(vdso, &vdso->seq, vdso_read_monotonic, tp, cpu)) goto fallback;
+            tp->tv_nsec = (tp->tv_nsec / 10000000) * 10000000;
+            return 0;
 
         default:
             break;
@@ -450,17 +432,13 @@ int clock_getres(int clock_id, struct timespec *tp) {
  * ============================================================ */
 
 long getpid(void) {
-    const struct vdso_data *vdso = vdso_page_current();
+    unsigned cpu = 0;
+    const struct vdso_data *vdso = vdso_page_current(&cpu);
     if (!vdso) goto fallback;
 
-    uint64_t seq;
-    uint64_t pid;
-    do {
-        seq = __atomic_load_n(&vdso->pid_cpu_seq, __ATOMIC_ACQUIRE);
-        if (seq & 1) continue;
-        pid = __atomic_load_n(&vdso->pid, __ATOMIC_RELAXED);
-    } while (__atomic_load_n(&vdso->pid_cpu_seq, __ATOMIC_ACQUIRE) != seq || (seq & 1));
-    return (long)pid;
+    long out[2];
+    if (vdso_read_seqlock_cpu(vdso, &vdso->pid_cpu_seq, vdso_read_pid_cpu, out, cpu)) goto fallback;
+    return out[0];
 
 fallback:
     vdso_log_once("[vdso_libc] getpid: vDSO unavailable, using syscall fallback\n");
@@ -475,18 +453,14 @@ fallback:
  * ============================================================ */
 
 int getcpu(unsigned *cpu, unsigned *node) {
-    const struct vdso_data *vdso = vdso_page_current();
+    unsigned vdso_cpu = 0;
+    const struct vdso_data *vdso = vdso_page_current(&vdso_cpu);
     if (!vdso) goto fallback;
 
-    uint64_t seq;
-    uint32_t cpu_id;
-    do {
-        seq = __atomic_load_n(&vdso->pid_cpu_seq, __ATOMIC_ACQUIRE);
-        if (seq & 1) continue;
-        cpu_id = __atomic_load_n(&vdso->cpu_id, __ATOMIC_RELAXED);
-    } while (__atomic_load_n(&vdso->pid_cpu_seq, __ATOMIC_ACQUIRE) != seq || (seq & 1));
+    long out[2];
+    if (vdso_read_seqlock_cpu(vdso, &vdso->pid_cpu_seq, vdso_read_pid_cpu, out, vdso_cpu)) goto fallback;
 
-    if (cpu) *cpu = cpu_id;
+    if (cpu) *cpu = (unsigned)out[1];
     if (node) *node = 0; /* NUMA not supported yet */
     return 0;
 
@@ -500,7 +474,6 @@ fallback:
         : "=a"(ret)
         : "a"(309), "D"(cpu), "S"(node)
         : "rcx", "r11", "memory");
-    /* Syscall writes CPU to *cpu and node to *node; return value is in ret */
     return (int)ret;
 }
 
@@ -509,7 +482,8 @@ fallback:
  * ============================================================ */
 
 uint64_t get_time_ns_tsc(void) {
-    const struct vdso_data *vdso = vdso_page_current();
+    unsigned cpu = 0;
+    const struct vdso_data *vdso = vdso_page_current(&cpu);
     if (!vdso) {
         vdso_log_once("[vdso_libc] get_time_ns_tsc: vDSO unavailable, returning 0\n");
         return 0;
