@@ -14,7 +14,9 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
         }
         // SAFETY: init_vdso publishes permanent, initialized page info before selftests.
         let frame = unsafe { (*ptr).frame() };
-        let count = frame_info::count(frame.start_address());
+        let count = frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        ));
         if count == 0 {
             return Err("vDSO frame lacks kernel reference");
         }
@@ -23,18 +25,25 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
 
     let mut fa = BuddyFrameAllocator;
     let space = AddressSpace::new(&mut fa).ok_or("address space allocation failed")?;
+    let base = crate::vdso::FIXED_INIT_VDSO_BASE;
     let result = (|| {
         let mut mapper = test_mapper(&space)?;
-        vdso_map_into(&mut mapper, &mut fa).map_err(|_| "bulk vDSO mapping failed")?;
+        vdso_map_into(base, &mut mapper, &mut fa).map_err(|_| "bulk vDSO mapping failed")?;
         for &(frame, count) in &frames {
-            if frame_info::count(frame.start_address()) != count + 1 {
+            if frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+                frame.start_address().as_u64(),
+            )) != count + 1
+            {
                 return Err("bulk mapping did not acquire one reference");
             }
         }
-        if vdso_map_cpu_page_into(0, &mut mapper, &mut fa).is_ok() {
+        if vdso_map_cpu_page_into(base, 0, &mut mapper, &mut fa).is_ok() {
             return Err("duplicate vDSO mapping succeeded");
         }
-        if frame_info::count(frames[0].0.start_address()) != frames[0].1 + 1 {
+        if frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+            frames[0].0.start_address().as_u64(),
+        )) != frames[0].1 + 1
+        {
             return Err("failed mapping changed reference count");
         }
         Ok(())
@@ -42,7 +51,10 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
     space.destroy();
     result?;
     for &(frame, count) in &frames {
-        if frame_info::count(frame.start_address()) != count {
+        if frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        )) != count
+        {
             return Err("bulk mapping destruction did not balance references");
         }
     }
@@ -50,9 +62,12 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
     let space = AddressSpace::new(&mut fa).ok_or("address space allocation failed")?;
     let result = (|| {
         let mut mapper = test_mapper(&space)?;
-        vdso_map_cpu_page_into(0, &mut mapper, &mut fa)
+        vdso_map_cpu_page_into(base, 0, &mut mapper, &mut fa)
             .map_err(|_| "fault-time vDSO mapping failed")?;
-        if frame_info::count(frames[0].0.start_address()) != frames[0].1 + 1 {
+        if frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+            frames[0].0.start_address().as_u64(),
+        )) != frames[0].1 + 1
+        {
             return Err("fault-time mapping did not acquire one reference");
         }
         Ok(())
@@ -60,14 +75,17 @@ pub(crate) fn test_frame_references() -> Result<(), &'static str> {
     space.destroy();
     result?;
     for &(frame, count) in &frames {
-        if frame_info::count(frame.start_address()) != count {
+        if frame_info::count(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        )) != count
+        {
             return Err("fault-time mapping destruction did not balance references");
         }
     }
     Ok(())
 }
 
-fn test_mapper(
+pub(crate) fn test_mapper(
     space: &AddressSpace,
 ) -> Result<x86_64::structures::paging::OffsetPageTable<'_>, &'static str> {
     let offset = *crate::memory::PHYSICAL_MEMORY_OFFSET

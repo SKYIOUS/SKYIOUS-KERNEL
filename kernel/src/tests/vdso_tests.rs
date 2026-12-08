@@ -3,7 +3,7 @@
 use crate::selftest;
 use crate::task::scheduler::MAX_CPUS;
 use crate::vdso::{
-    read_tsc_base_seqlock, seqlock_read_pid_cpu, seqlock_read_time, vdso_get_cpu, vdso_virt_addr_for_cpu, VDSO_BASE,
+    read_tsc_base_seqlock, seqlock_read_pid_cpu, seqlock_read_time, vdso_get_cpu, vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE,
 };
 use core::sync::atomic::Ordering;
 use x86_64::structures::paging::mapper::TranslateResult;
@@ -83,17 +83,17 @@ fn benchmark_vdso(
 
 /// Verify vDSO page is mapped at the expected virtual address.
 pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
-    let vdso = vdso_get_cpu(crate::smp::get_cpu_id()).expect("vDSO page not initialized");
+    let cpu_id = crate::smp::get_cpu_id();
+    let vdso = vdso_get_cpu(cpu_id).expect("vDSO page not initialized");
 
     // Verify the virtual address matches our constant
-    let expected = vdso_virt_addr_for_cpu(crate::smp::get_cpu_id());
-    if expected != VDSO_BASE + (crate::smp::get_cpu_id() as u64) * 4096 {
+    let expected = vdso_virt_addr_for_cpu(FIXED_INIT_VDSO_BASE, cpu_id);
+    if expected != FIXED_INIT_VDSO_BASE + (cpu_id as u64) * 4096 {
         return Err("vDSO virtual address mismatch");
     }
 
     // Inspect the userspace page-table entry to verify mapping
-    let cpu_id = crate::smp::get_cpu_id() as usize;
-    let vdso_vaddr = VDSO_BASE + (cpu_id as u64) * 4096;
+    let vdso_vaddr = vdso_virt_addr_for_cpu(FIXED_INIT_VDSO_BASE, cpu_id);
     crate::tests::mqueue_contract::with_user_page(|_| {
         let current = crate::task::process::CURRENT_PROCESS.lock();
         let proc = current.as_ref().ok_or("mapping fixture has no process")?;
@@ -103,7 +103,8 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
         // SAFETY: the fixture activated this space and holds it live until return.
         let mut mapper =
             unsafe { proc.address_space.mapper() }.ok_or("mapping fixture mapper unavailable")?;
-        crate::vdso::vdso_map_into(&mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
+        let base = proc.address_space.vdso_base;
+        crate::vdso::vdso_map_into(base, &mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
             .map_err(|_| "mapping fixture vDSO mapping failed")?;
         match mapper.translate(x86_64::VirtAddr::new(vdso_vaddr)) {
             TranslateResult::Mapped { flags, .. }
@@ -525,11 +526,12 @@ fn map_vdso_into_as(
 
     let mut frames = [PhysAddr::new(0); crate::task::scheduler::MAX_CPUS];
 
+    let base = addr_space.vdso_base;
     let mut mapper = unsafe { addr_space.mapper().ok_or("mapper unavailable")? };
-    crate::vdso::vdso_map_into(&mut mapper, fa).map_err(|_| "vdso_map_into failed")?;
+    crate::vdso::vdso_map_into(base, &mut mapper, fa).map_err(|_| "vdso_map_into failed")?;
 
     for cpu in 0..crate::task::scheduler::MAX_CPUS {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(cpu)));
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(base, cpu)));
         match mapper.translate(page.start_address()) {
             TranslateResult::Mapped { frame, flags, .. } => {
                 if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
@@ -614,9 +616,10 @@ pub fn test_vdso_fork_preserves_pages() -> Result<(), &'static str> {
     {
         // SAFETY: the child table is inactive and exclusively owned by this test.
         let mapper = unsafe { child.mapper() }.ok_or("child mapper unavailable")?;
+        let base = child.vdso_base;
         for cpu in 0..MAX_CPUS {
             let page =
-                Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(cpu)));
+                Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(base, cpu)));
             match mapper.translate(page.start_address()) {
                 TranslateResult::Mapped { frame, flags, .. } => {
                     if frame.start_address() != parent_frames[cpu] {
@@ -1178,11 +1181,10 @@ pub fn test_vdso_page_permissions() -> Result<(), &'static str> {
 
     // Check the current process's page table entry for the vDSO page
     let cpu_id = crate::smp::get_cpu_id() as usize;
-    let vdso_vaddr = crate::vdso::VDSO_BASE + (cpu_id as u64) * 4096;
-
     let _ = crate::tests::mqueue_contract::with_user_page(|_| {
         let current = crate::task::process::CURRENT_PROCESS.lock();
         let proc = current.as_ref().ok_or("no current process")?;
+        let vdso_vaddr = vdso_virt_addr_for_cpu(proc.address_space.vdso_base, cpu_id);
         // SAFETY: the fixture activated this space and holds it live until return.
         let mapper = unsafe { proc.address_space.mapper() }.ok_or("mapper unavailable")?;
         match mapper.translate(VirtAddr::new(vdso_vaddr)) {
@@ -1338,11 +1340,11 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
     use x86_64::VirtAddr;
 
     let cpu_id = crate::smp::get_cpu_id() as usize;
-    let vdso_vaddr = crate::vdso::VDSO_BASE + (cpu_id as u64) * 4096;
-
     let _ = crate::tests::mqueue_contract::with_user_page(|_| {
         let current = CURRENT_PROCESS.lock();
         let proc = current.as_ref().ok_or("no current process")?;
+        let vdso_base = proc.address_space.vdso_base;
+        let vdso_vaddr = vdso_virt_addr_for_cpu(vdso_base, cpu_id);
         
         // SAFETY: the fixture activated this space and holds it live until return.
         let mut mapper = unsafe { proc.address_space.mapper() }.ok_or("mapper unavailable")?;
@@ -1366,9 +1368,8 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
         let _ = frame;
 
         // Verify page is no longer mapped
-        match mapper.translate(VirtAddr::new(vdso_vaddr)) {
-            TranslateResult::Mapped { .. } => return Err("vDSO page still mapped after unmap"),
-            _ => {}
+        if let TranslateResult::Mapped { .. } = mapper.translate(VirtAddr::new(vdso_vaddr)) {
+            return Err("vDSO page still mapped after unmap");
         }
 
         // Now access the vDSO page via seqlock read - this should trigger a page fault
@@ -1377,7 +1378,7 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
         // Instead, we verify the mapping can be re-established.
         
         // Re-map using the standard vDSO mapping function
-        crate::vdso::vdso_map_cpu_page_into(cpu_id, &mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
+        crate::vdso::vdso_map_cpu_page_into(vdso_base, cpu_id, &mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
             .map_err(|_| "vdso_map_cpu_page_into failed after unmap")?;
 
         // Verify remapped correctly

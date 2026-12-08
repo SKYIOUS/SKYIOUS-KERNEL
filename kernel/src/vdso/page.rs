@@ -8,23 +8,42 @@ use x86_64::VirtAddr;
 
 use crate::vdso::data::VdsoData;
 
-/// Base virtual address for vDSO pages in user space.
-/// Each CPU gets a page at VDSO_BASE + cpu_id * 4096.
-/// x86_64: 256 KiB below USER_MMAP_TOP (0x0000_7FFF_FFFF_0000)
-pub const VDSO_BASE: u64 = 0x0000_7FFF_FFFC_0000;
+/// Fixed vDSO base for init process (PID 1) — for debugging.
+pub const FIXED_INIT_VDSO_BASE: u64 = 0x0000_7FFF_FFFC_0000;
 
-/// Virtual address of vDSO page for a specific CPU.
-pub const fn vdso_virt_addr_for_cpu(cpu_id: usize) -> u64 {
-    VDSO_BASE + (cpu_id as u64) * 4096
+/// ASLR range for execve'd processes.
+/// 1 GiB range below USER_MMAP_TOP (0x0000_7FFF_FFFF_0000).
+pub const VDSO_ASLR_MIN: u64 = 0x0000_7FFF_F000_0000;
+pub const VDSO_ASLR_MAX: u64 = 0x0000_7FFF_FFF0_0000;
+
+/// Maximum number of CPUs (from scheduler).
+pub const VDSO_MAX_CPUS: u64 = crate::task::scheduler::MAX_CPUS as u64;
+/// Total size of all per-CPU vDSO pages.
+pub const VDSO_TOTAL_SIZE: u64 = VDSO_MAX_CPUS * 4096;
+
+/// Valid base range for ASLR (leaves room for all CPU pages).
+pub const VDSO_ASLR_BASE_MIN: u64 = VDSO_ASLR_MIN;
+pub const VDSO_ASLR_BASE_MAX: u64 = VDSO_ASLR_MAX - VDSO_TOTAL_SIZE;
+
+/// Compute per-CPU virtual address from base.
+pub const fn vdso_virt_addr_for_cpu(base: u64, cpu_id: usize) -> u64 {
+    base + (cpu_id as u64) * 4096
+}
+
+/// Generate randomized vDSO base for execve.
+pub fn random_vdso_base() -> u64 {
+    let range = VDSO_ASLR_BASE_MAX - VDSO_ASLR_BASE_MIN;
+    let offset = crate::task::process::Process::aslr_entropy() % range;
+    (VDSO_ASLR_BASE_MIN + offset) & !0xFFF
 }
 
 /// Per-CPU vDSO page info for kernel access via HHDM.
-/// Stores physical frame + userspace virtual address + HHDM virtual address for each CPU.
+/// Stores physical frame + HHDM virtual address for each CPU.
 /// HHDM vaddr is cached to avoid PHYSICAL_MEMORY_OFFSET lookup on every access (especially in timer IRQ).
+/// Userspace virtual address is computed from per-process base + cpu_id * 4096.
 #[derive(Clone, Copy)]
 pub struct VdsoPageInfo {
     frame: PhysFrame<Size4KiB>,
-    user_vaddr: u64,
     hhdm_vaddr: u64,
 }
 
@@ -32,11 +51,6 @@ impl VdsoPageInfo {
     /// Get the physical frame backing this vDSO page.
     pub(crate) fn frame(&self) -> PhysFrame<Size4KiB> {
         self.frame
-    }
-
-    /// Get the userspace virtual address of this vDSO page.
-    pub(crate) fn user_vaddr(&self) -> u64 {
-        self.user_vaddr
     }
 
     /// Get the HHDM virtual address of this vDSO page.
@@ -129,7 +143,8 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
             frame.start_address().as_u64(),
         ));
 
-        let user_vaddr = vdso_virt_addr_for_cpu(cpu_id);
+        // Init process uses fixed base
+        let _user_vaddr = vdso_virt_addr_for_cpu(FIXED_INIT_VDSO_BASE, cpu_id);
 
         // Initialize the page via HHDM (same mapping used by readers) to ensure cache coherency
         let Some(&phys_offset) = crate::memory::PHYSICAL_MEMORY_OFFSET.get() else {
@@ -194,10 +209,9 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         // Ensure all initialization writes are visible before publishing the page pointer
         core::sync::atomic::fence(Ordering::SeqCst);
 
-        // Store frame info in static array
+        // Store frame info in static array (no user_vaddr — computed from per-process base at map time)
         let info = VdsoPageInfo {
             frame,
-            user_vaddr,
             hhdm_vaddr,
         };
         // SAFETY: Writing to static MaybeUninit array during single-threaded init.
@@ -218,7 +232,7 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         crate::serial_write("[VDSO] CPU ");
         crate::serial_write_hex(cpu_id as u64);
         crate::serial_write(" page at 0x");
-        crate::serial_write_hex(user_vaddr);
+        crate::serial_write_hex(vdso_virt_addr_for_cpu(FIXED_INIT_VDSO_BASE, cpu_id));
         crate::serial_write("\n");
     }
 
@@ -243,11 +257,12 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
 ///
 /// Call this when creating a new process/isolate.
 pub fn vdso_map_into(
+    base: u64,
     mapper: &mut impl Mapper<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
 ) -> Result<(), ()> {
     for cpu_id in 0..crate::task::scheduler::MAX_CPUS {
-        vdso_map_cpu_page_into(cpu_id, mapper, frame_allocator)?;
+        vdso_map_cpu_page_into(base, cpu_id, mapper, frame_allocator)?;
     }
     Ok(())
 }
@@ -256,6 +271,7 @@ pub fn vdso_map_into(
 ///
 /// Used by the page fault handler when a specific vDSO page is accessed.
 pub fn vdso_map_cpu_page_into<F: FrameAllocator<Size4KiB>>(
+    base: u64,
     cpu_id: usize,
     mapper: &mut impl Mapper<Size4KiB>,
     frame_allocator: &mut F,
@@ -271,7 +287,8 @@ pub fn vdso_map_cpu_page_into<F: FrameAllocator<Size4KiB>>(
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
     // SAFETY: VDSO_PAGES only stores valid pointers from init_vdso.
     let info = unsafe { &*ptr };
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(info.user_vaddr()));
+    let user_vaddr = vdso_virt_addr_for_cpu(base, cpu_id);
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(user_vaddr));
     // SAFETY: info.frame was allocated by init_vdso and is a valid physical frame.
     unsafe {
         mapper

@@ -10,7 +10,7 @@ use x86_64::structures::idt::{InterruptStackFrame, PageFaultErrorCode};
 use x86_64::structures::paging::PageTableFlags;
 
 use super::diag::IrqFmtBuf;
-use crate::vdso::{vdso_map_cpu_page_into, VDSO_BASE};
+use crate::vdso::vdso_map_cpu_page_into;
 
 // Page-fault dispatch trampoline. The IDT #PF entry points here instead of
 // directly at `page_fault_handler` so user-copy faults can be aborted
@@ -124,16 +124,17 @@ pub(super) extern "x86-interrupt" fn page_fault_handler(
         // Handle vDSO page fault: map the specific CPU's vDSO page if fault is in vDSO range
         // Only handle non-protection-violation faults (demand paging); let protection
         // violations continue to the existing fault handling path.
-        const VDSO_RANGE_END: u64 = VDSO_BASE + (crate::task::scheduler::MAX_CPUS as u64) * 4096;
-        if fault_addr.as_u64() >= VDSO_BASE
-            && fault_addr.as_u64() < VDSO_RANGE_END
+        let vdso_base = proc.address_space.vdso_base;
+        let vdso_range_end = vdso_base + (crate::task::scheduler::MAX_CPUS as u64) * 4096;
+        if fault_addr.as_u64() >= vdso_base
+            && fault_addr.as_u64() < vdso_range_end
             && !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
         {
-            let cpu_id = ((fault_addr.as_u64() - VDSO_BASE) / 4096) as usize;
+            let cpu_id = ((fault_addr.as_u64() - vdso_base) / 4096) as usize;
             use crate::memory::buddy::BuddyFrameAllocator;
             let mut fa = BuddyFrameAllocator;
             if let Some(mut mapper) = unsafe { proc.address_space.mapper() } {
-                let _ = vdso_map_cpu_page_into(cpu_id, &mut mapper, &mut fa);
+                let _ = vdso_map_cpu_page_into(vdso_base, cpu_id, &mut mapper, &mut fa);
             }
             return;
         }
@@ -200,7 +201,11 @@ pub(super) extern "x86-interrupt" fn page_fault_handler(
                                 .map_to(page, frame, flags, &mut fa)
                                 .map(|f| f.flush())
                         };
-                        crate::memory::frame_info::increment(frame.start_address());
+                        crate::memory::frame_info::increment(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                frame.start_address().as_u64(),
+                            ),
+                        );
 
                         // Account memory in cgroup
                         {
@@ -250,7 +255,11 @@ pub(super) extern "x86-interrupt" fn page_fault_handler(
                                 .map_to(page, frame, flags, &mut fa)
                                 .map(|f| f.flush())
                         };
-                        crate::memory::frame_info::increment(frame.start_address());
+                        crate::memory::frame_info::increment(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                frame.start_address().as_u64(),
+                            ),
+                        );
                         // Account memory in cgroup
                         {
                             let cg_path = &proc.cgroup_path;

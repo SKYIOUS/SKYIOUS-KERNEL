@@ -1358,12 +1358,15 @@ pub fn sys_execve(
     use crate::memory::paging::AddressSpace;
     use crate::vdso::vdso_map_into;
     let mut frame_allocator = crate::memory::buddy::BuddyFrameAllocator;
-    let new_as =
+    let mut new_as =
         AddressSpace::new(&mut frame_allocator).expect("Failed to create new AddressSpace");
+
+    // Randomize vDSO base for this process (ASLR)
+    new_as.vdso_base = crate::vdso::random_vdso_base();
 
     // Map vDSO page into the new address space
     if let Some(mut mapper) = unsafe { new_as.mapper() } {
-        if let Err(()) = vdso_map_into(&mut mapper, &mut frame_allocator) {
+        if let Err(()) = vdso_map_into(new_as.vdso_base, &mut mapper, &mut frame_allocator) {
             crate::serial_write("[EXEC] vDSO mapping failed\n");
         }
     }

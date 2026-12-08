@@ -724,19 +724,16 @@ impl Process {
                 };
 
                 // Reject any PT_LOAD memory range that intersects the mapped vDSO window.
-                // vDSO is mapped at VDSO_BASE (0x0000_7FFF_FFFC_0000) with MAX_CPUS pages.
+                // vDSO is mapped at address_space.vdso_base with MAX_CPUS pages.
                 // Use overflow-safe range intersection check.
-                {
-                    const VDSO_BASE: u64 = 0x0000_7FFF_FFFC_0000;
-                    const VDSO_END: u64 =
-                        VDSO_BASE + (crate::task::scheduler::MAX_CPUS as u64) * 4096;
-                    // Check if [virt_start, virt_end) intersects [VDSO_BASE, VDSO_END)
-                    let seg_start = virt_start;
-                    let seg_end = virt_end;
-                    // Overlap exists if: seg_start < VDSO_END && VDSO_BASE < seg_end
-                    if seg_start < VDSO_END && VDSO_BASE < seg_end {
-                        return Err("ELF segment intersects vDSO window");
-                    }
+                let vdso_base = address_space.vdso_base;
+                let vdso_end = vdso_base + (crate::task::scheduler::MAX_CPUS as u64) * 4096;
+                // Check if [virt_start, virt_end) intersects [vdso_base, vdso_end)
+                let seg_start = virt_start;
+                let seg_end = virt_end;
+                // Overlap exists if: seg_start < vdso_end && vdso_base < seg_end
+                if seg_start < vdso_end && vdso_base < seg_end {
+                    return Err("ELF segment intersects vDSO window");
                 }
 
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -801,7 +798,11 @@ impl Process {
                                     .map_err(|_| "Failed to map ELF page")?
                                     .flush();
                             }
-                            crate::memory::frame_info::increment(f.start_address());
+                            crate::memory::frame_info::increment(
+                                crate::memory::frame_info::FrameId::from_phys(
+                                    f.start_address().as_u64(),
+                                ),
+                            );
                             f
                         }
                     };
@@ -991,7 +992,11 @@ impl Process {
                 Some(frame) => frames.push(frame),
                 None => {
                     for f in &frames {
-                        crate::memory::frame_info::decrement(f.start_address());
+                        crate::memory::frame_info::decrement(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                f.start_address().as_u64(),
+                            ),
+                        );
                     }
                     return Err(());
                 }
@@ -1009,7 +1014,9 @@ impl Process {
                     .expect("map_to failed")
                     .flush();
             }
-            crate::memory::frame_info::increment(frame.start_address());
+            crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+                frame.start_address().as_u64(),
+            ));
         }
 
         // Add VMA for user stack.
@@ -1039,7 +1046,9 @@ impl Process {
                 .expect("guard page map failed")
                 .flush();
         }
-        crate::memory::frame_info::increment(guard_frame.start_address());
+        crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+            guard_frame.start_address().as_u64(),
+        ));
         self.add_vma(Vma {
             start: guard_addr,
             end: guard_addr + 4096,
@@ -1193,10 +1202,10 @@ impl Process {
         push_u64(0, &mut rsp)?; // value = no interpreter loaded yet
         push_u64(7, &mut rsp)?; // type
                                 // AT_SYSINFO_EHDR (vDSO address) - Linux uses 33
-                                // This kernel uses per-CPU vDSO pages at VDSO_BASE + cpu_id * 4096.
-                                // AT_SYSINFO_EHDR points to VDSO_BASE (CPU 0's page). Userspace computes
-                                // per-CPU page addresses as VDSO_BASE + cpu_id * 4096.
-        push_u64(crate::vdso::VDSO_BASE, &mut rsp)?; // value = vDSO base virtual address
+                                // This kernel uses per-CPU vDSO pages at base + cpu_id * 4096.
+                                // AT_SYSINFO_EHDR points to base (CPU 0's page). Userspace computes
+                                // per-CPU page addresses as base + cpu_id * 4096.
+        push_u64(self.address_space.vdso_base, &mut rsp)?; // value = vDSO base virtual address
         #[cfg(not(target_arch = "x86_64"))]
         push_u64(0, &mut rsp)?; // value = 0 (no vDSO on other arches)
         push_u64(33, &mut rsp)?; // type = AT_SYSINFO_EHDR

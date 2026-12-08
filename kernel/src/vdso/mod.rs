@@ -3,8 +3,9 @@
 //! Provides lock-free access to time, PID, and CPU ID without syscalls.
 //! Updated by kernel on timer ticks and context switches; read by userspace via seqlock.
 //!
-//! Per-CPU pages: each CPU has its own vDSO page at VDSO_BASE + cpu_id * 4096
+//! Per-CPU pages: each CPU has its own vDSO page at base + cpu_id * 4096
 //! to eliminate cache-line false sharing on timer tick updates.
+//! Base is per-process: fixed for init, randomized (ASLR) for execve'd processes.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -35,7 +36,9 @@ pub use flags::{kernel_flags, vdso_accumulate_preinit_flag, vdso_apply_kernel_fl
 #[allow(unused_imports)]
 pub use page::{
     init_vdso, vdso_cpu_offline, vdso_get_cpu, vdso_map_cpu_page_into, vdso_map_into, vdso_page,
-    vdso_virt_addr_for_cpu, VDSO_BASE, VDSO_PAGES,
+    vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE, VDSO_PAGES,
+    VDSO_ASLR_MIN, VDSO_ASLR_MAX, VDSO_ASLR_BASE_MIN, VDSO_ASLR_BASE_MAX, VDSO_TOTAL_SIZE,
+    random_vdso_base,
 };
 
 #[allow(unused_imports)]
