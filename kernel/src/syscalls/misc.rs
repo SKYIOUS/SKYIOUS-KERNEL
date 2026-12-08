@@ -30,6 +30,7 @@ const fn clock_resolution(clock_id: u64) -> (i64, i64) {
     const CLOCK_SKYIOUS_BOOT_NS: u64 = 102;
     const CLOCK_SKYIOUS_KERNEL_FLAGS: u64 = 103;
     const CLOCK_SKYIOUS_PROCESS_INFO: u64 = 104;
+    const CLOCK_SKYIOUS_VDSO_VERSION: u64 = 105;
 
     match clock_id {
         CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => (0, 1),
@@ -39,7 +40,8 @@ const fn clock_resolution(clock_id: u64) -> (i64, i64) {
         | CLOCK_SKYIOUS_SCHED_DEADLINE
         | CLOCK_SKYIOUS_BOOT_NS
         | CLOCK_SKYIOUS_KERNEL_FLAGS
-        | CLOCK_SKYIOUS_PROCESS_INFO => (0, 1),
+        | CLOCK_SKYIOUS_PROCESS_INFO
+        | CLOCK_SKYIOUS_VDSO_VERSION => (0, 1),
         CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => (0, 0),
         _ => (0, 0),
     }
@@ -64,6 +66,7 @@ pub fn sys_clock_gettime_kernel(clock_id: u64, tp: &mut Timespec) -> u64 {
     const CLOCK_SKYIOUS_BOOT_NS: u64 = 102;
     const CLOCK_SKYIOUS_KERNEL_FLAGS: u64 = 103;
     const CLOCK_SKYIOUS_PROCESS_INFO: u64 = 104;
+    const CLOCK_SKYIOUS_VDSO_VERSION: u64 = 105;
 
     // Fast path: try vDSO TSC-based time for CLOCK_MONOTONIC, CLOCK_REALTIME, and COARSE clocks (x86_64 only)
     #[cfg(target_arch = "x86_64")]
@@ -393,6 +396,33 @@ pub fn sys_clock_gettime_kernel(clock_id: u64, tp: &mut Timespec) -> u64 {
                 }
             }
         }
+        CLOCK_SKYIOUS_VDSO_VERSION => {
+            // vDSO ABI version — read directly from vDSO page (read-only after init)
+            #[cfg(target_arch = "x86_64")]
+            {
+                let vdso_ptr = crate::vdso_page();
+                if !vdso_ptr.is_null() {
+                    let vdso = unsafe { &*vdso_ptr };
+                    let version = vdso.vdso_abi_version.load(Ordering::Acquire);
+                    Timespec {
+                        tv_sec: version as i64,
+                        tv_nsec: 0,
+                    }
+                } else {
+                    Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }
+            }
+        }
         CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
             // Alarm clocks - not implemented
             return errno::Errno::EINVAL as u64;
@@ -422,6 +452,7 @@ pub fn sys_clock_gettime(clock_id: u64, tp: *mut Timespec) -> u64 {
     const CLOCK_SKYIOUS_BOOT_NS: u64 = 102;
     const CLOCK_SKYIOUS_KERNEL_FLAGS: u64 = 103;
     const CLOCK_SKYIOUS_PROCESS_INFO: u64 = 104;
+    const CLOCK_SKYIOUS_VDSO_VERSION: u64 = 105;
 
     // Fast path: try vDSO TSC-based time for CLOCK_MONOTONIC, CLOCK_REALTIME, and COARSE clocks (x86_64 only)
     #[cfg(target_arch = "x86_64")]
@@ -583,6 +614,33 @@ pub fn sys_clock_gettime(clock_id: u64, tp: *mut Timespec) -> u64 {
                     }
                 };
                 ts
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }
+            }
+        }
+        CLOCK_SKYIOUS_VDSO_VERSION => {
+            // vDSO ABI version — read directly from vDSO page (read-only after init)
+            #[cfg(target_arch = "x86_64")]
+            {
+                let vdso_ptr = crate::vdso_page();
+                if !vdso_ptr.is_null() {
+                    let vdso = unsafe { &*vdso_ptr };
+                    let version = vdso.vdso_abi_version.load(Ordering::Acquire);
+                    Timespec {
+                        tv_sec: version as i64,
+                        tv_nsec: 0,
+                    }
+                } else {
+                    Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    }
+                }
             }
             #[cfg(not(target_arch = "x86_64"))]
             {

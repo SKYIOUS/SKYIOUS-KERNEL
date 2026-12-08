@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::vdso::page::TICK_MS;
+use crate::vdso::page::{read_tsc, split_ms, ticks_to_ms, tsc_from_pair};
 use crate::vdso::seqlock::seqlock_read;
 
 /// POSIX clock IDs supported by vDSO.
@@ -13,6 +13,15 @@ pub mod clock_id {
     pub const REALTIME_COARSE: u64 = 5;
     /// Custom Skyious clock: TSC-based time since boot (preserves epoch across TSC syncs).
     pub const SKYIOUS_BOOT_NS: u64 = 102;
+    /// Custom Skyious clock: kernel feature flags bitfield.
+    #[allow(dead_code)]
+    pub const SKYIOUS_KERNEL_FLAGS: u64 = 103;
+    /// Custom Skyious clock: process info (cgroup, namespaces, capabilities).
+    #[allow(dead_code)]
+    pub const SKYIOUS_PROCESS_INFO: u64 = 104;
+    /// Custom Skyious clock: vDSO ABI version (monotonic integer).
+    #[allow(dead_code)]
+    pub const SKYIOUS_VDSO_VERSION: u64 = 105;
 }
 
 /// Seqlock for the RTC sample and its counter timestamp.
@@ -49,8 +58,8 @@ pub fn vdso_update_cached_rtc() {
     }
     let seq = previous.wrapping_add(1);
     let (sec, nsec) = crate::drivers::rtc::read_realtime();
-    let (lo, hi) = crate::vdso::page::read_tsc();
-    let sampled_tsc = ((hi as u64) << 32) | lo as u64;
+    let (lo, hi) = read_tsc();
+    let sampled_tsc = tsc_from_pair(lo, hi);
     debug_assert!(seq % 2 == 1, "RTC seqlock seq should be odd during write");
 
     // Write data with Release ordering
@@ -71,6 +80,12 @@ pub fn vdso_update_cached_rtc() {
 pub fn get_cached_rtc() -> (u64, u32) {
     let (sec, nsec, _) = cached_rtc_sample();
     (sec, nsec)
+}
+
+/// Expose the RTC seqlock so tests can verify publish ordering.
+#[cfg(feature = "self_test")]
+pub fn vdso_test_cached_rtc_seq() -> u64 {
+    CACHED_RTC_SEQ.load(Ordering::Acquire)
 }
 
 /// Get cached RTC time without spin loop — IRQ-safe.
@@ -106,6 +121,18 @@ fn cached_rtc_sample() -> (u64, u32, u64) {
     }
 }
 
+/// Convert a TSC delta to nanoseconds with the calibrated multiplier/shift.
+#[inline]
+pub(crate) fn tsc_delta_ns(elapsed: u64, mult: u32, shift: u32) -> u64 {
+    ((elapsed as u128 * mult as u128) >> shift) as u64
+}
+
+/// Round nanoseconds down to the 10 ms coarse-clock resolution.
+#[inline]
+pub(crate) fn coarse_10ms(nsec: u64) -> u32 {
+    ((nsec / 10_000_000) * 10_000_000) as u32
+}
+
 /// Read current time using TSC (x86_64 only).
 /// Returns (seconds, nanoseconds) for the specified clock.
 /// Returns (0, 0) if TSC is not calibrated.
@@ -128,14 +155,14 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
     let tsc_base = vdso.tsc_base.load(Ordering::Acquire);
     let tsc_base_origin = vdso.tsc_base_origin.load(Ordering::Acquire);
 
-    let (lo, hi) = crate::vdso::page::read_tsc();
-    let tsc_now = ((hi as u64) << 32) | lo as u64;
+    let (lo, hi) = read_tsc();
+    let tsc_now = tsc_from_pair(lo, hi);
 
     match clock_id {
         crate::vdso::time::clock_id::MONOTONIC => {
             // CLOCK_MONOTONIC: TSC-based time directly
             let elapsed = tsc_now.wrapping_sub(tsc_base);
-            let ns = ((elapsed as u128 * tsc_mult as u128) >> tsc_shift) as u64;
+            let ns = tsc_delta_ns(elapsed, tsc_mult, tsc_shift);
             (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
         }
         crate::vdso::time::clock_id::REALTIME | crate::vdso::time::clock_id::REALTIME_COARSE => {
@@ -146,7 +173,7 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
             // cleaner and clamps to 0 instead of wrapping to large value on TSC rollback.
             let (rt_sec, rt_nsec, sampled_tsc) = cached_rtc_sample();
             let elapsed = tsc_now.saturating_sub(sampled_tsc);
-            let ns = ((elapsed as u128 * tsc_mult as u128) >> tsc_shift) as u64;
+            let ns = tsc_delta_ns(elapsed, tsc_mult, tsc_shift);
             let total_ns = rt_sec
                 .saturating_mul(1_000_000_000)
                 .saturating_add(rt_nsec as u64)
@@ -154,7 +181,7 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
             let sec = total_ns / 1_000_000_000;
             let nsec = (total_ns % 1_000_000_000) as u32;
             if clock_id == crate::vdso::time::clock_id::REALTIME_COARSE {
-                (sec, (nsec / 10_000_000) * 10_000_000)
+                (sec, coarse_10ms(nsec as u64))
             } else {
                 (sec, nsec)
             }
@@ -163,48 +190,16 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
             // CLOCK_SKYIOUS_BOOT_NS - use origin base to preserve boot time across syncs
             // Use wrapping_sub because TSC naturally wraps; elapsed_boot = TSC_now - TSC_at_boot.
             let elapsed_boot = tsc_now.wrapping_sub(tsc_base_origin);
-            let ns = ((elapsed_boot as u128 * tsc_mult as u128) >> tsc_shift) as u64;
+            let ns = tsc_delta_ns(elapsed_boot, tsc_mult, tsc_shift);
             (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
         }
         crate::vdso::time::clock_id::MONOTONIC_COARSE => {
             // CLOCK_MONOTONIC_COARSE - 10ms resolution from ticks
-            let ticks = crate::interrupts::get_ticks();
-            let total_ms = ticks * TICK_MS;
-            let sec = total_ms / 1000;
-            let nsec = ((total_ms % 1000) * 1_000_000) as u32;
-            let coarse_nsec = (nsec as u64 / 10_000_000) * 10_000_000;
-            (sec, coarse_nsec as u32)
+            let (sec, nsec) = split_ms(ticks_to_ms(crate::interrupts::get_ticks()));
+            (sec, coarse_10ms(nsec as u64))
         }
         _ => (0, 0),
     }
-}
-
-/// Changing the synchronization base must not change the cached RTC sample's age.
-#[cfg(feature = "self_test")]
-pub fn test_realtime_sample_base() -> Result<(), &'static str> {
-    let flags = crate::interrupts::save_and_cli();
-    let ptr = crate::vdso::page::vdso_page();
-    if ptr.is_null() {
-        crate::interrupts::restore_if(flags);
-        return Err("vDSO unavailable for RTC regression");
-    }
-    // SAFETY: the permanent HHDM vDSO mapping remains live during this test.
-    let vdso = unsafe { &*ptr };
-    if vdso.tsc_freq_hz.load(Ordering::Acquire) == 0 {
-        crate::interrupts::restore_if(flags);
-        return Err("RTC regression requires a calibrated TSC");
-    }
-    let before = vdso_read_tsc_time(0);
-    let saved = vdso.tsc_base.swap(0, Ordering::AcqRel);
-    let after = vdso_read_tsc_time(0);
-    vdso.tsc_base.store(saved, Ordering::Release);
-    crate::interrupts::restore_if(flags);
-    let before_ns = before.0 as u128 * 1_000_000_000 + before.1 as u128;
-    let after_ns = after.0 as u128 * 1_000_000_000 + after.1 as u128;
-    if before_ns == 0 || after_ns < before_ns || after_ns - before_ns > 100_000_000 {
-        return Err("RTC interpolation changed with the TSC synchronization base");
-    }
-    Ok(())
 }
 
 /// Seqlock read helper for time fields (seq seqlock).

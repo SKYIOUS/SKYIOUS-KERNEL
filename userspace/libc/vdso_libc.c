@@ -342,7 +342,15 @@ int clock_gettime(int clock_id, struct timespec *tp) {
             tp->tv_nsec = (long)((ns_flags & 0xFFFFFFFF) | ((cap_eff & 0xFFFFFFFF) << 32));
             return 0;
         }
-
+        
+        case 105: /* CLOCK_SKYIOUS_VDSO_VERSION */ {
+            /* SKYIOUS-native: vDSO ABI version (monotonic integer) */
+            uint32_t version = (uint32_t)__atomic_load_n(&vdso->vdso_abi_version, __ATOMIC_ACQUIRE);
+            tp->tv_sec = (long)version;
+            tp->tv_nsec = 0;
+            return 0;
+        }
+        
         case 5: /* CLOCK_REALTIME_COARSE */ {
             /* Coarse clocks: 10ms resolution - read tick-based fields directly (no seqlock needed) */
             uint64_t seq;
@@ -415,6 +423,7 @@ int clock_getres(int clock_id, struct timespec *tp) {
         case 102: /* CLOCK_SKYIOUS_BOOT_NS */
         case 103: /* CLOCK_SKYIOUS_KERNEL_FLAGS */
         case 104: /* CLOCK_SKYIOUS_PROCESS_INFO */
+        case 105: /* CLOCK_SKYIOUS_VDSO_VERSION */
             tp->tv_sec = 0;
             tp->tv_nsec = 1;
             return 0;

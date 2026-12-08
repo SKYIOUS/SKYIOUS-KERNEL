@@ -52,6 +52,7 @@ enum vdso_timer_source {
 #define CLOCK_SKYIOUS_BOOT_NS       102
 #define CLOCK_SKYIOUS_KERNEL_FLAGS  103
 #define CLOCK_SKYIOUS_PROCESS_INFO  104
+#define CLOCK_SKYIOUS_VDSO_VERSION  105
 
 /* Syscall numbers (x86_64 Linux-compatible) */
 #define SYS_clock_gettime   228
