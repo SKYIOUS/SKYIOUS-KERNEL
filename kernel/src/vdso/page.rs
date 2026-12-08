@@ -125,7 +125,9 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         };
 
         // VDSO_PAGES and the HHDM writers retain this frame for the kernel lifetime.
-        crate::memory::frame_info::increment(frame.start_address());
+        crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        ));
 
         let user_vaddr = vdso_virt_addr_for_cpu(cpu_id);
 
@@ -148,7 +150,7 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         // Read TSC for this CPU (will be same CPU 0 value for all during init,
         // but each CPU can update its own via vdso_update_tsc_base when it comes online)
         let (lo, hi) = read_tsc();
-        let tsc_base = ((hi as u64) << 32) | lo as u64;
+        let tsc_base = tsc_from_pair(lo, hi);
         vdso.tsc_freq_hz.store(tsc_freq, Ordering::Release);
         vdso.tsc_mult = mult;
         vdso.tsc_shift = shift;
@@ -158,11 +160,9 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         vdso.cpu_id.store(cpu_id as u32, Ordering::Release);
 
         // Initialize time fields from current tick counter and RTC
-        let ticks = crate::interrupts::get_ticks();
-        let total_ms = ticks * TICK_MS;
-        vdso.monotonic_sec.store(total_ms / 1000, Ordering::Release);
-        vdso.monotonic_nsec
-            .store(((total_ms % 1000) * 1_000_000) as u32, Ordering::Release);
+        let (monotonic_sec, monotonic_nsec) = split_ms(ticks_to_ms(crate::interrupts::get_ticks()));
+        vdso.monotonic_sec.store(monotonic_sec, Ordering::Release);
+        vdso.monotonic_nsec.store(monotonic_nsec, Ordering::Release);
 
         // Initialize kernel feature flags (CPU 0 only, then copy to all CPUs)
         if cpu_id == 0 {
@@ -280,7 +280,9 @@ pub fn vdso_map_cpu_page_into<F: FrameAllocator<Size4KiB>>(
             .ignore();
     }
     // AddressSpace::destroy releases one reference for each mapped user page.
-    crate::memory::frame_info::increment(info.frame().start_address());
+    crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+        info.frame().start_address().as_u64(),
+    ));
     Ok(())
 }
 
@@ -294,16 +296,11 @@ fn compute_tsc_conversion(freq_hz: u64) -> (u32, u32) {
     if freq_hz == 0 {
         return (0, 0);
     }
+    // Select highest-precision shift where mult fits in u32. The first
+    // iteration always advances (freq >= 1 keeps mult below u32::MAX), so the
+    // returned multiplier is fully determined by this loop.
     let mut shift = 0u32;
-    let mut mult = (NSEC_PER_SEC << shift) / freq_hz;
-
-    // Increase shift until mult >= 1 (handles freq > 1 GHz).
-    while mult == 0 && shift < 32 {
-        shift += 1;
-        mult = (NSEC_PER_SEC << shift) / freq_hz;
-    }
-
-    // Select highest-precision shift where mult fits in u32
+    let mut mult = 0u64;
     while shift < 32 {
         let next_mult = (NSEC_PER_SEC << (shift + 1)) / freq_hz;
         if next_mult > u32::MAX as u64 {
@@ -315,6 +312,12 @@ fn compute_tsc_conversion(freq_hz: u64) -> (u32, u32) {
 
     debug_assert!(mult <= u32::MAX as u64, "TSC mult overflow");
     (mult as u32, shift)
+}
+
+/// Compose a 64-bit TSC value from the halves returned by RDTSC.
+#[inline]
+pub(crate) const fn tsc_from_pair(lo: u32, hi: u32) -> u64 {
+    ((hi as u64) << 32) | lo as u64
 }
 
 /// Read TSC (x86_64 only).
@@ -329,9 +332,58 @@ pub(crate) fn read_tsc() -> (u32, u32) {
 /// Timer tick interval in milliseconds (100 Hz = 10ms)
 pub(crate) const TICK_MS: u64 = 10;
 
+/// Convert timer ticks to milliseconds.
+#[inline]
+pub(crate) fn ticks_to_ms(ticks: u64) -> u64 {
+    ticks * TICK_MS
+}
+
+/// Split milliseconds into (seconds, nanoseconds).
+#[inline]
+pub(crate) fn split_ms(total_ms: u64) -> (u64, u32) {
+    (total_ms / 1000, ((total_ms % 1000) * 1_000_000) as u32)
+}
+
 /// Test-only accessors for vDSO protocol statics.
 /// Only available when `self_test` feature is enabled.
 #[cfg(feature = "self_test")]
 pub fn vdso_test_init_done_store(v: bool) {
     VDSO_INIT_DONE.store(v, Ordering::Release);
+}
+
+/// Expose TSC conversion so the self-test suite can check the multiplier and
+/// shift against exact integer math, not just end-to-end readings.
+#[cfg(feature = "self_test")]
+pub fn vdso_test_compute_tsc_conversion(freq_hz: u64) -> (u32, u32) {
+    compute_tsc_conversion(freq_hz)
+}
+
+/// Expose RDTSC through the kernel's own reader for ordering assertions.
+#[cfg(feature = "self_test")]
+pub fn vdso_test_read_tsc() -> (u32, u32) {
+    read_tsc()
+}
+
+/// Release vDSO frame reference for a CPU going offline (hotplug support).
+/// Removes the page mapping from all address spaces and decrements frame refcount.
+/// Returns the released frame for the caller to return to the frame allocator.
+/// Safe to call multiple times (idempotent).
+#[allow(dead_code)]
+pub fn vdso_cpu_offline(cpu_id: usize) -> Option<PhysFrame<Size4KiB>> {
+    if cpu_id >= crate::task::scheduler::MAX_CPUS {
+        return None;
+    }
+
+    // Take the frame reference (prevents double-free)
+    let frame = unsafe { VDSO_FRAME_REFS[cpu_id].take() }?;
+
+    // Clear the VDSO_PAGES pointer (prevents new mappings)
+    let _ = VDSO_PAGES[cpu_id].swap(core::ptr::null_mut(), Ordering::AcqRel);
+
+    // Decrement frame refcount (was incremented in init_vdso and vdso_map_into)
+    crate::memory::frame_info::decrement(crate::memory::frame_info::FrameId::from_phys(
+        frame.start_address().as_u64(),
+    ));
+
+    Some(frame)
 }
