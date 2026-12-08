@@ -135,7 +135,7 @@ pub(crate) fn coarse_10ms(nsec: u64) -> u32 {
 
 /// Read current time using TSC (x86_64 only).
 /// Returns (seconds, nanoseconds) for the specified clock.
-/// Returns (0, 0) if TSC is not calibrated.
+/// Returns (0, 0) if TSC is not calibrated or ABI version mismatch.
 #[cfg(target_arch = "x86_64")]
 pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
     let vdso_ptr = crate::vdso::page::vdso_page();
@@ -144,6 +144,11 @@ pub fn vdso_read_tsc_time(clock_id: u64) -> (u64, u32) {
     }
     // SAFETY: vdso_page returns valid pointer if not null
     let vdso = unsafe { &*vdso_ptr };
+
+    // Verify vDSO ABI version matches kernel expectation (v1)
+    if vdso.vdso_abi_version.load(Ordering::Acquire) != 1 {
+        return (0, 0); // Version mismatch -> trigger syscall fallback
+    }
 
     let tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
     if tsc_freq == 0 {
