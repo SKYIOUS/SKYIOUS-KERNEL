@@ -256,6 +256,7 @@ pub fn check_fs_access(path: &str, access: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vahi_syscalls::landlock::LandlockPathRule;
 
     #[test]
     fn test_ruleset_check_access_allowed() {
@@ -263,6 +264,7 @@ mod tests {
             rules: alloc::vec![LandlockPathRule {
                 path_prefix: String::from("/home/"),
                 allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                handled_access: SUPPORTED_FS_ACCESS,
             }],
             handled_access_fs: SUPPORTED_FS_ACCESS,
             locked: false,
@@ -278,6 +280,7 @@ mod tests {
             rules: alloc::vec![LandlockPathRule {
                 path_prefix: String::from("/home/"),
                 allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
+                handled_access: SUPPORTED_FS_ACCESS,
             }],
             handled_access_fs: SUPPORTED_FS_ACCESS,
             locked: false,
@@ -316,10 +319,12 @@ mod tests {
                 LandlockPathRule {
                     path_prefix: String::from("/"),
                     allowed_access: 0, // deny all
+                    handled_access: SUPPORTED_FS_ACCESS,
                 },
                 LandlockPathRule {
                     path_prefix: String::from("/home/user/"),
                     allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                    handled_access: SUPPORTED_FS_ACCESS,
                 },
             ],
             handled_access_fs: SUPPORTED_FS_ACCESS,

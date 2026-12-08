@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(region.is_rx.load(Ordering::SeqCst), 1);
 
         // Get a function pointer (valid only after flip_to_rx)
-        let _fn: fn() = region.get_fn();
+        let _fn: *const u8 = region.get_fn();
         // In a real test we'd call the function, but here we just verify the ptr is non-null
         assert!(!_fn.is_null());
     }

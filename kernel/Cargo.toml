@@ -60,7 +60,7 @@ iommu = []
 strict_drift = []
 
 [profile.dev]
-panic = "abort"
+panic = "unwind"
 rustflags = ["-Z", "stack-protector=strong", "-C", "force-frame-pointers=yes", "--emit-relocs"]
 
 [profile.test]
@@ -71,5 +71,5 @@ debug = "line-directives-only"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 rustflags = ["-Z", "stack-protector=strong", "-C", "force-frame-pointers=yes", "--emit-relocs"]

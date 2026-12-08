@@ -143,3 +143,108 @@ impl Drop for PooledDma {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::sync::atomic::{AtomicIsize, Ordering};
+    use std::alloc::{GlobalAlloc, System};
+    use std::sync::Mutex;
+
+    /// The counters below are process-global; run these tests one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Live 4096-byte, 4096-aligned allocations — the only layout `DmaBuf`
+    /// requests. Counting them is the only way to observe that `Drop` freed.
+    static LIVE_PAGES: AtomicIsize = AtomicIsize::new(0);
+
+    fn tracked(layout: &Layout) -> bool {
+        layout.size() == 4096 && layout.align() == 4096
+    }
+
+    struct CountingAlloc;
+
+    // SAFETY: pure pass-through to the system allocator; pointers and layouts
+    // are forwarded unchanged and nothing is retained.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if tracked(&layout) {
+                LIVE_PAGES.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if tracked(&layout) {
+                LIVE_PAGES.fetch_sub(1, Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+    #[test]
+    fn buf_exposes_its_own_layout() {
+        let _serial = SERIAL.lock().unwrap();
+        let b = DmaBuf::new(4096).expect("4 KiB DMA buffer");
+        assert_eq!(b.size(), 4096);
+        assert_eq!(
+            b.virt() as usize % 4096,
+            0,
+            "DMA buffers must be page-aligned"
+        );
+        assert_ne!(b.phys(), 0, "physical address must be a real address");
+        assert_eq!(b.phys() % 4096, 0, "physical address must be page-aligned");
+        assert_eq!(b.as_ptr(), b.virt() as *const u8);
+    }
+
+    #[test]
+    fn buf_as_mut_ptr_is_writable() {
+        let _serial = SERIAL.lock().unwrap();
+        let mut b = DmaBuf::new(4096).unwrap();
+        assert_eq!(b.as_mut_ptr(), b.virt());
+        // SAFETY: 4096-byte buffer owned exclusively by this binding.
+        unsafe { b.as_mut_ptr().write(0xA5) };
+        // SAFETY: same allocation, reading back the byte just written.
+        assert_eq!(unsafe { *b.as_ptr() }, 0xA5);
+    }
+
+    #[test]
+    fn buf_drop_releases_the_page() {
+        let _serial = SERIAL.lock().unwrap();
+        let before = LIVE_PAGES.load(Ordering::SeqCst);
+        drop(DmaBuf::new(4096).unwrap());
+        assert_eq!(
+            LIVE_PAGES.load(Ordering::SeqCst),
+            before,
+            "DmaBuf::drop must free the page"
+        );
+    }
+
+    #[test]
+    fn pooled_exposes_its_own_layout() {
+        let _serial = SERIAL.lock().unwrap();
+        let mut p = PooledDma::alloc(4096, 0x1AF4).expect("pooled 4 KiB buffer");
+        assert_eq!(p.size(), 4096);
+        assert_ne!(p.phys(), 0);
+        assert_eq!(p.phys() % 4096, 0);
+        assert_eq!(p.as_ptr(), p.virt() as *const u8);
+        assert_eq!(p.as_mut_ptr(), p.virt());
+    }
+
+    #[test]
+    fn pooled_drop_releases_the_page() {
+        let _serial = SERIAL.lock().unwrap();
+        let before = LIVE_PAGES.load(Ordering::SeqCst);
+        drop(PooledDma::alloc(4096, 0).unwrap());
+        assert_eq!(
+            LIVE_PAGES.load(Ordering::SeqCst),
+            before,
+            "PooledDma::drop must free the page when it did not come from the pool"
+        );
+    }
+}

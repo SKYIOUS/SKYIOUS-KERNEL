@@ -17,7 +17,7 @@ use crate::vdso::{
     vdso_sync_tsc_across_cpus, vdso_test_cached_rtc_seq, vdso_test_compute_tsc_conversion,
     vdso_test_read_tsc, vdso_update_cached_rtc, vdso_update_my_tsc_base, vdso_update_pid_cpu,
     vdso_update_process_info, vdso_update_thread_cputime, vdso_update_time, vdso_update_tsc_base,
-    vdso_virt_addr_for_cpu, TEST_DRIFT_THRESHOLD_NS, FIXED_INIT_VDSO_BASE, VDSO_PAGES,
+    vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE, TEST_DRIFT_THRESHOLD_NS, VDSO_PAGES,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -194,7 +194,8 @@ fn test_vdso_address_arithmetic() -> Result<(), &'static str> {
     if crate::vdso::VDSO_TOTAL_SIZE != (crate::task::scheduler::MAX_CPUS as u64) * 4096 {
         return Err("VDSO_TOTAL_SIZE incorrect");
     }
-    if crate::vdso::VDSO_ASLR_BASE_MAX != crate::vdso::VDSO_ASLR_MAX - crate::vdso::VDSO_TOTAL_SIZE {
+    if crate::vdso::VDSO_ASLR_BASE_MAX != crate::vdso::VDSO_ASLR_MAX - crate::vdso::VDSO_TOTAL_SIZE
+    {
         return Err("VDSO_ASLR_BASE_MAX incorrect");
     }
 

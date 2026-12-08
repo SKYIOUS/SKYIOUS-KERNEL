@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_cfi_valid_target() {
-        let addr = test_function as usize;
+        let addr = test_function as *const () as usize;
         cfi_register_target(addr);
         assert!(cfi_check(addr));
     }
@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn test_cfi_unregister() {
-        let addr = test_function as usize;
+        let addr = test_function as *const () as usize;
         cfi_register_target(addr);
         assert!(cfi_check(addr));
         cfi_unregister_target(addr);

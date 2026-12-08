@@ -162,7 +162,9 @@ pub fn swap_in_page(virt_page_addr: u64) -> Option<u64> {
 
     free_swap_slot(dev_idx, slot_idx);
 
-    crate::frame_info::increment(frame.start_address());
+    crate::frame_info::increment(crate::frame_info::FrameId::from_phys(
+        frame.start_address().as_u64(),
+    ));
     Some(phys_addr)
 }
 

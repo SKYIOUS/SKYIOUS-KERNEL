@@ -395,7 +395,7 @@ pub fn schedule() {
             crate::drivers::watchdog::check();
         }
 
-        crate::memory::frame_info::drain_deferred();
+        crate::memory::frame_info::x86_64_api::drain_deferred();
         hlt();
     }
 }

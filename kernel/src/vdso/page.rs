@@ -210,10 +210,7 @@ pub fn init_vdso(mut frame_allocator: impl FrameAllocator<Size4KiB>) -> Result<(
         core::sync::atomic::fence(Ordering::SeqCst);
 
         // Store frame info in static array (no user_vaddr — computed from per-process base at map time)
-        let info = VdsoPageInfo {
-            frame,
-            hhdm_vaddr,
-        };
+        let info = VdsoPageInfo { frame, hhdm_vaddr };
         // SAFETY: Writing to static MaybeUninit array during single-threaded init.
         // The write is properly initialized, and the pointer is published with Release ordering.
         unsafe {

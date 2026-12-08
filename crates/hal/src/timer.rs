@@ -314,3 +314,122 @@ impl Timer for RiscvTimeTimer {
         Some(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Busy-wait: the TSC keeps counting while the thread sleeps too, but a
+    /// sleep can overshoot arbitrarily far on a loaded CI host.
+    fn spin(micros: u64) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_micros(micros) {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn tsc_timer(freq_hz: u64) -> TscTimer {
+        let t = TscTimer::new();
+        t.init(freq_hz);
+        t
+    }
+
+    #[test]
+    fn uncalibrated_timer_reports_zero() {
+        let t = TscTimer::new();
+        assert_eq!(t.tsc_frequency(), 0);
+        assert_eq!(t.ticks(), 0, "without a frequency there is no time base");
+    }
+
+    #[test]
+    fn init_sets_frequency_and_start_point() {
+        let t = tsc_timer(1_000_000_000);
+        assert_eq!(t.tsc_frequency(), 1_000_000_000);
+        assert_eq!(t.resolution_ns(), 1);
+
+        spin(2_000);
+        let elapsed = t.ticks();
+        // 2 ms of wall clock in microseconds, with slack for a stalled host.
+        assert!(
+            (1_000..10_000_000).contains(&elapsed),
+            "expected ~2 ms of TSC microseconds, got {elapsed}"
+        );
+
+        let again = t.ticks();
+        assert!(again >= elapsed, "ticks must not go backwards");
+    }
+
+    #[test]
+    fn frequency_floor_is_inclusive() {
+        // 1 MHz is the smallest usable frequency (divisor == 1). A `<=` at the
+        // floor would wrongly report a stopped timer.
+        let t = tsc_timer(1_000_000);
+        assert_eq!(t.tsc_frequency(), 1_000_000);
+        spin(2_000);
+        let elapsed = t.ticks();
+        assert!(
+            elapsed > 1_000,
+            "a calibrated 1 MHz timer must count, got {elapsed}"
+        );
+    }
+
+    #[test]
+    fn set_frequency_updates_without_breaking_reads() {
+        let t = tsc_timer(1_000_000_000);
+        spin(1_000);
+        t.set_frequency(2_000_000_000);
+        assert_eq!(t.tsc_frequency(), 2_000_000_000);
+        let elapsed = t.ticks();
+        assert!(
+            elapsed < 10_000_000,
+            "changing frequency must not move the time base, got {elapsed}"
+        );
+    }
+
+    #[test]
+    fn as_any_downcasts_to_tsc_timer() {
+        let t = TscTimer::new();
+        let any = t.as_any().expect("TSC timer supports downcasting");
+        assert!(any.downcast_ref::<TscTimer>().is_some());
+    }
+
+    struct FixedTimer(u64);
+
+    impl Timer for FixedTimer {
+        fn ticks(&self) -> u64 {
+            self.0
+        }
+        fn set_period(&self, _micros: u64) {}
+        fn start(&self) {}
+        fn stop(&self) {}
+        fn resolution_ns(&self) -> u64 {
+            1
+        }
+        fn calibrate(&self) {}
+    }
+
+    /// One test: `CURRENT_TIMER` is process-global state.
+    #[test]
+    fn global_timer_registration_and_reads() {
+        assert_eq!(current_time_us(), 0, "no timer registered yet");
+        assert!(current_timer().is_none());
+        assert_eq!(get_tsc_frequency(), 0);
+
+        register_timer(Arc::new(FixedTimer(424_242)));
+        assert_eq!(current_time_us(), 424_242);
+        assert!(current_timer().is_some());
+        assert_eq!(
+            get_tsc_frequency(),
+            0,
+            "a timer that cannot downcast reports no TSC frequency"
+        );
+
+        let tsc = Arc::new(TscTimer::new());
+        tsc.set_frequency(1_500_000_000);
+        register_timer(tsc);
+        assert_eq!(get_tsc_frequency(), 1_500_000_000);
+    }
+}

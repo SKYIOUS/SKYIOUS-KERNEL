@@ -7,6 +7,7 @@ use super::{boot, drivers, gui, init_kaslr, task};
 use super::{coverage, selftest, tests};
 use crate::arch::Arch;
 
+#[cfg(not(test))]
 pub fn oom_kill() -> ! {
     crate::task::oom::handle_oom()
 }

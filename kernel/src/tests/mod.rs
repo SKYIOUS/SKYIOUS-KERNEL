@@ -41,6 +41,8 @@ pub mod userptr_contract;
 pub mod vdso_frame_refs;
 #[cfg(target_arch = "x86_64")]
 pub mod vdso_tests;
+#[cfg(target_arch = "x86_64")]
+pub mod vdso_unit_tests;
 pub mod vfs_tests;
 
 /// Test function signature
@@ -82,6 +84,8 @@ pub fn register_all() {
     process_lifecycle_tests::register();
     userptr_contract::register();
     abi_args::register();
+    #[cfg(target_arch = "x86_64")]
+    vdso_unit_tests::register();
     #[cfg(target_arch = "x86_64")]
     vdso_tests::register();
     elf_dyn_bounds::register();

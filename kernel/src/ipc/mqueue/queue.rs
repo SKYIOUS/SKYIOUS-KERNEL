@@ -14,7 +14,7 @@ const MQ_PRIO_MAX: u32 = 32768;
 const MQ_MSG_OVERHEAD: u64 = 96;
 
 /// A registered `mq_notify(2)` request. One-shot: removed when it fires.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MqNotify {
     pub owner_pid: u64,
     pub signo: u32,

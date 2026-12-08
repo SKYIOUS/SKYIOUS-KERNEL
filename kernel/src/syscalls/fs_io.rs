@@ -999,7 +999,11 @@ pub fn sys_mremap(
                     flush.flush();
                     // Refcounted release: a COW-shared frame stays alive for the
                     // other address space, and hits 0 -> deferred free otherwise.
-                    crate::memory::frame_info::decrement(frame.start_address());
+                    crate::memory::frame_info::decrement(
+                        crate::memory::frame_info::FrameId::from_phys(
+                            frame.start_address().as_u64(),
+                        ),
+                    );
                 }
                 page_addr += page_size;
             }
@@ -1100,7 +1104,11 @@ pub fn sys_mremap(
                         Ok(flush) => flush.flush(),
                         // Second failure: the page is lost, so release the frame.
                         Err(_) => {
-                            crate::memory::frame_info::decrement(frame.start_address());
+                            crate::memory::frame_info::decrement(
+                                crate::memory::frame_info::FrameId::from_phys(
+                                    frame.start_address().as_u64(),
+                                ),
+                            );
                         }
                     }
                     // Roll back the pages moved so far, then report the failure.

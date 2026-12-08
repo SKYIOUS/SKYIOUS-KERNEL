@@ -83,5 +83,30 @@ pub struct VdsoData {
     _reserved: [u64; 493], // Fill to 4096 bytes exactly (493 * 8 = 3944, 128 bytes header = 4072, padding = 24)
 }
 
-// Compile-time size check
-const _: () = assert!(core::mem::size_of::<VdsoData>() == 4096);
+// Userspace ABI: field offsets are part of the published vDSO contract
+// (docs/interfaces/vdso.md). They must never move silently.
+const _: () = {
+    assert!(core::mem::size_of::<VdsoData>() == 4096);
+    assert!(core::mem::align_of::<VdsoData>() == 4096);
+    assert!(core::mem::offset_of!(VdsoData, seq) == 0x000);
+    assert!(core::mem::offset_of!(VdsoData, monotonic_sec) == 0x008);
+    assert!(core::mem::offset_of!(VdsoData, monotonic_nsec) == 0x010);
+    assert!(core::mem::offset_of!(VdsoData, realtime_sec) == 0x018);
+    assert!(core::mem::offset_of!(VdsoData, realtime_nsec) == 0x020);
+    assert!(core::mem::offset_of!(VdsoData, tsc_freq_hz) == 0x028);
+    assert!(core::mem::offset_of!(VdsoData, tsc_mult) == 0x030);
+    assert!(core::mem::offset_of!(VdsoData, tsc_shift) == 0x034);
+    assert!(core::mem::offset_of!(VdsoData, tsc_base) == 0x038);
+    assert!(core::mem::offset_of!(VdsoData, tsc_base_origin) == 0x040);
+    assert!(core::mem::offset_of!(VdsoData, pid_cpu_seq) == 0x048);
+    assert!(core::mem::offset_of!(VdsoData, pid) == 0x050);
+    assert!(core::mem::offset_of!(VdsoData, cpu_id) == 0x058);
+    assert!(core::mem::offset_of!(VdsoData, thread_cputime_ns) == 0x060);
+    assert!(core::mem::offset_of!(VdsoData, kernel_flags) == 0x068);
+    assert!(core::mem::offset_of!(VdsoData, process_cgroup_id) == 0x070);
+    assert!(core::mem::offset_of!(VdsoData, process_namespace_flags) == 0x078);
+    assert!(core::mem::offset_of!(VdsoData, process_cap_effective) == 0x080);
+    assert!(core::mem::offset_of!(VdsoData, tsc_sync_ack_count) == 0x088);
+    assert!(core::mem::offset_of!(VdsoData, tsc_sync_seq) == 0x08C);
+    assert!(core::mem::offset_of!(VdsoData, vdso_abi_version) == 0x090);
+};

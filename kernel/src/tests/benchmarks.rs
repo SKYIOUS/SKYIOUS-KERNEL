@@ -336,7 +336,8 @@ fn test_memory_leak_audit() -> Result<(), &'static str> {
     }
     drop(boxes);
 
-    crate::memory::frame_info::drain_deferred();
+    #[cfg(target_arch = "x86_64")]
+    crate::memory::frame_info::x86_64_api::drain_deferred();
     phys::update_watermarks();
     slab::slab_update_hwm();
     let after = phys::audit_snapshot();

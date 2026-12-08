@@ -18,6 +18,7 @@ Execution plans: `docs/architecture/implementation-plan-1-deletion-campaign.md` 
 - Bootimage: `cargo build --features self_test -Zbuild-std=core,alloc --target x86_64-unknown-none` in `kernel/`, then `cargo run --quiet` in `builder/`.
 - QEMU gate: `qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=target\x86_64-vahi\debug\bootimage-vahi_kernel.bin -m 512M -smp N -nographic -serial file:<log> -no-reboot`; `tests/run_qemu_tests.py --expect-count auto` (count from `tests/selftest_count.txt`) must report 0 failed at smp 1 and 2.
 - `scripts/verify.ps1` runs the whole local gate set (fmt, policy, build, clippy, QEMU).
+- VDSO mutation gate: `VAHI_QEMU_GATE=1 cargo mutants --in-place -p vahi_kernel --file 'kernel/src/vdso/*.rs' --test-package builder --baseline skip --timeout 300` — each mutant is compiled and booted by `builder/tests/qemu_gate.rs`. Lint fallout is not a kill (`--cap-lints=allow`); a compile failure is.
 - Clippy `-D warnings` has pre-existing errors in arch/drivers/task/vfs — don't add new ones in touched files.
 - `kernel/src/drivers/serial.rs` has an uncommitted pre-existing TX-timeout change — not ours, keep.
 

@@ -109,26 +109,22 @@ impl Caller {
 /// `ptr` must be null or a userspace pointer; the range is validated by
 /// `read_user_string`.
 unsafe fn read_name(ptr: *const u8) -> Result<String, Errno> {
-    // Bounded read with an explicit terminator test: `read_user_string` folds
-    // "no NUL within the limit" into a generic error, which would report EFAULT
-    // where Linux reports ENAMETOOLONG for an over-long but readable name.
+    use crate::syscalls::user_access::UserStringError;
     const MAX: usize = NAME_MAX + 1;
-    if ptr.is_null() || !user_access::validate_ptr(ptr, MAX) {
-        return Err(Errno::EFAULT);
+    match user_access::read_user_string(ptr, MAX) {
+        Ok(name) => {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return Err(Errno::EACCES);
+            }
+            if name.len() > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            Ok(name)
+        }
+        Err(UserStringError::Fault) => Err(Errno::EFAULT),
+        Err(UserStringError::NoNul) => Err(Errno::ENAMETOOLONG),
+        Err(UserStringError::InvalidUtf8) => Err(Errno::EFAULT),
     }
-    let mut buf = alloc::vec![0u8; MAX];
-    if user_access::copy_from_user(&mut buf, ptr).is_err() {
-        return Err(Errno::EFAULT);
-    }
-    let len = buf
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(Errno::ENAMETOOLONG)?;
-    let name = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EFAULT)?;
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        return Err(Errno::EACCES);
-    }
-    Ok(String::from(name))
 }
 
 /// Copy mq_attr from userspace. Validation is per-caller: creation checks the

@@ -140,8 +140,12 @@ fn state_create_address_space(
     // Map vDSO page into the address space (x86_64 only)
     #[cfg(target_arch = "x86_64")]
     if let Some(mut mapper) = unsafe { address_space.mapper() } {
-        vdso_map_into(crate::vdso::FIXED_INIT_VDSO_BASE, &mut mapper, &mut frame_allocator)
-            .map_err(|_| BootError::VdsoMappingFailed)?;
+        vdso_map_into(
+            crate::vdso::FIXED_INIT_VDSO_BASE,
+            &mut mapper,
+            &mut frame_allocator,
+        )
+        .map_err(|_| BootError::VdsoMappingFailed)?;
     }
 
     let mut process =

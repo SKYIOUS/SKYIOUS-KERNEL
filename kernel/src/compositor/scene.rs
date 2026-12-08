@@ -2,6 +2,8 @@
 //!
 //! The gui owns the scene state (windows, damage rects, backbuffer pointer).
 //! The HwCompositor owns the HW blit path (shadows, blur, blend, flip).
+use crate::gui::surface::DirtyRect;
+
 /// Scene snapshot passed from gui to HwCompositor for each frame.
 #[derive(Debug, Clone)]
 pub struct GuiScene {
@@ -25,18 +27,4 @@ pub struct GuiWindow {
     pub blur_radius: u32,
     pub shadow: Option<crate::compositor::shadow::ShadowParams>,
     pub z_order: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DirtyRect {
-    pub x: usize,
-    pub y: usize,
-    pub w: usize,
-    pub h: usize,
-}
-
-impl DirtyRect {
-    pub fn from_xywh(x: usize, y: usize, w: usize, h: usize) -> Self {
-        DirtyRect { x, y, w, h }
-    }
 }

@@ -13,6 +13,9 @@ const DRIFT_THRESHOLD_NS: u64 = 1000;
 #[cfg(feature = "strict_drift")]
 const DRIFT_THRESHOLD_NS: u64 = 100;
 
+#[cfg(feature = "self_test")]
+pub(crate) const TEST_DRIFT_THRESHOLD_NS: u64 = DRIFT_THRESHOLD_NS;
+
 /// Execute a seqlock write on a CPU's vDSO page for the given seqlock field.
 /// Shared logic for time seqlock (vdso.seq) and pid/cpu seqlock (vdso.pid_cpu_seq).
 /// Safe for IRQ context (no allocation, no blocking).
@@ -39,10 +42,9 @@ where
 /// Uses seqlock: odd seq = writing, even seq = consistent.
 /// Fields updated: monotonic_sec, monotonic_nsec, realtime_sec, realtime_nsec.
 pub fn vdso_update_time() {
-    let ticks = crate::interrupts::get_ticks();
-    let total_ms = ticks * crate::vdso::page::TICK_MS;
-    let monotonic_sec = total_ms / 1000;
-    let monotonic_nsec = ((total_ms % 1000) * 1_000_000) as u32;
+    let (monotonic_sec, monotonic_nsec) = crate::vdso::page::split_ms(
+        crate::vdso::page::ticks_to_ms(crate::interrupts::get_ticks()),
+    );
 
     // Use IRQ-safe version (no spin loop) since this runs in timer interrupt.
     // Accepts at most ~1ms staleness (writer critical section duration).
@@ -132,7 +134,7 @@ pub fn vdso_update_tsc_base(cpu_id: u32) {
         |vdso| &vdso.pid_cpu_seq,
         |vdso| {
             let (lo, hi) = crate::vdso::page::read_tsc();
-            let tsc_base = ((hi as u64) << 32) | lo as u64;
+            let tsc_base = crate::vdso::page::tsc_from_pair(lo, hi);
             vdso.tsc_base.store(tsc_base, Ordering::Release);
         },
     );
@@ -234,6 +236,61 @@ pub fn vdso_sync_tsc_across_cpus() {
     }
 }
 
+/// Per-CPU drift evidence computed from one set of TSC base samples.
+pub(crate) struct TscDriftReport {
+    pub(crate) min_tsc: u64,
+    pub(crate) max_tsc: u64,
+    pub(crate) min_cpu: usize,
+    pub(crate) max_cpu: usize,
+    pub(crate) drift_ns: u64,
+    pub(crate) exceeds_threshold: bool,
+}
+
+/// Compute TSC drift from already-sampled per-CPU bases.
+///
+/// Zero bases (CPU not synchronized) are ignored. Returns None unless at least
+/// two CPUs have a usable base and the TSC frequency is known.
+pub(crate) fn drift_from_samples(
+    current_cpu: usize,
+    current_tsc: u64,
+    samples: &[(usize, u64)],
+    tsc_freq: u64,
+) -> Option<TscDriftReport> {
+    let valid_count = samples.iter().filter(|(_, base)| *base != 0).count();
+    if valid_count < 2 || tsc_freq == 0 {
+        return None;
+    }
+
+    let mut min_tsc = current_tsc;
+    let mut max_tsc = current_tsc;
+    let mut min_cpu = current_cpu;
+    let mut max_cpu = current_cpu;
+    for &(cpu_id, base) in samples {
+        if base == 0 {
+            continue;
+        }
+        if base < min_tsc {
+            min_tsc = base;
+            min_cpu = cpu_id;
+        }
+        if base > max_tsc {
+            max_tsc = base;
+            max_cpu = cpu_id;
+        }
+    }
+
+    let tsc_diff = max_tsc.wrapping_sub(min_tsc);
+    let drift_ns = (tsc_diff as u128 * 1_000_000_000u128 / tsc_freq as u128) as u64;
+    Some(TscDriftReport {
+        min_tsc,
+        max_tsc,
+        min_cpu,
+        max_cpu,
+        drift_ns,
+        exceeds_threshold: drift_ns > DRIFT_THRESHOLD_NS,
+    })
+}
+
 /// Check TSC drift across all online CPUs.
 /// Reads each CPU's tsc_base from its vDSO page under pid_cpu_seq seqlock,
 /// converts to nanoseconds using the TSC frequency, and logs a warning if drift exceeds threshold.
@@ -241,83 +298,55 @@ pub fn vdso_check_tsc_drift() {
     // Read current CPU's TSC directly without mutating vDSO (avoids seqlock *write*
     // that vdso_update_my_tsc_base() would perform, which could conflict with context
     // switch also using pid_cpu_seq). Other CPUs' tsc_base are read via seqlock read.
+    let current_cpu = crate::smp::get_cpu_id();
     let (lo, hi) = crate::vdso::page::read_tsc();
-    let current_tsc = ((hi as u64) << 32) | lo as u64;
+    let current_tsc = crate::vdso::page::tsc_from_pair(lo, hi);
 
     let mut cpu_array = [0usize; crate::task::scheduler::MAX_CPUS];
     let cpu_count = crate::task::scheduler::online_cpu_ids_into(&mut cpu_array);
     let online_cpus = &cpu_array[..cpu_count];
 
-    // First pass: count valid CPUs and get frequency (using seqlock read for tsc_base)
-    let mut valid_count = 0;
+    let mut samples = [(0usize, 0u64); crate::task::scheduler::MAX_CPUS];
+    let mut sample_count = 0usize;
     let mut tsc_freq = 0u64;
     for &cpu_id in online_cpus {
         if let Some(vdso) = crate::vdso::page::vdso_get_cpu(cpu_id) {
-            // Read tsc_base under pid_cpu_seq seqlock
-            let base = crate::vdso::time::read_tsc_base_seqlock(vdso);
-            if let Some(base) = base {
+            if let Some(base) = crate::vdso::time::read_tsc_base_seqlock(vdso) {
                 if base != 0 {
-                    valid_count += 1;
                     if tsc_freq == 0 {
                         tsc_freq = vdso.tsc_freq_hz.load(Ordering::Acquire);
                     }
+                    samples[sample_count] = (cpu_id, base);
+                    sample_count += 1;
                 }
             }
         }
     }
 
-    if valid_count < 2 || tsc_freq == 0 {
-        // Need at least 2 CPUs and valid TSC frequency to check drift
+    let Some(report) =
+        drift_from_samples(current_cpu, current_tsc, &samples[..sample_count], tsc_freq)
+    else {
+        return;
+    };
+    if !report.exceeds_threshold {
         return;
     }
 
-    // Include current CPU's TSC in the drift check (read directly, no seqlock)
-    let mut min_tsc = current_tsc;
-    let mut max_tsc = current_tsc;
-    let mut min_cpu = crate::smp::get_cpu_id();
-    let mut max_cpu = min_cpu;
-
-    // Second pass: find min and max tsc_base across all CPUs (using seqlock read)
-    for &cpu_id in online_cpus {
-        if let Some(vdso) = crate::vdso::page::vdso_get_cpu(cpu_id) {
-            let base = crate::vdso::time::read_tsc_base_seqlock(vdso);
-            if let Some(base) = base {
-                if base == 0 {
-                    continue;
-                }
-                if base < min_tsc {
-                    min_tsc = base;
-                    min_cpu = cpu_id;
-                }
-                if base > max_tsc {
-                    max_tsc = base;
-                    max_cpu = cpu_id;
-                }
-            }
-        }
-    }
-
-    // Convert TSC difference to nanoseconds: ns = (tsc_diff * 1e9) / freq
-    let tsc_diff = max_tsc.wrapping_sub(min_tsc);
-    let drift_ns = (tsc_diff as u128 * 1_000_000_000u128 / tsc_freq as u128) as u64;
-
-    if drift_ns > DRIFT_THRESHOLD_NS {
-        crate::serial_write("[TSC DRIFT] WARNING: TSC drift detected!\n");
-        crate::serial_write("[TSC DRIFT] CPU ");
-        crate::serial_write_hex(min_cpu as u64);
-        crate::serial_write(" (tsc_base=0x");
-        crate::serial_write_hex(min_tsc);
-        crate::serial_write(") vs CPU ");
-        crate::serial_write_hex(max_cpu as u64);
-        crate::serial_write(" (tsc_base=0x");
-        crate::serial_write_hex(max_tsc);
-        crate::serial_write(") drift=");
-        crate::serial_write_hex(drift_ns);
-        crate::serial_write(" ns (threshold=");
-        crate::serial_write_hex(DRIFT_THRESHOLD_NS);
-        crate::serial_write(" ns)\n");
-        crate::serial_write("[TSC DRIFT] TSC freq=");
-        crate::serial_write_hex(tsc_freq);
-        crate::serial_write(" Hz\n");
-    }
+    crate::serial_write("[TSC DRIFT] WARNING: TSC drift detected!\n");
+    crate::serial_write("[TSC DRIFT] CPU ");
+    crate::serial_write_hex(report.min_cpu as u64);
+    crate::serial_write(" (tsc_base=0x");
+    crate::serial_write_hex(report.min_tsc);
+    crate::serial_write(") vs CPU ");
+    crate::serial_write_hex(report.max_cpu as u64);
+    crate::serial_write(" (tsc_base=0x");
+    crate::serial_write_hex(report.max_tsc);
+    crate::serial_write(") drift=");
+    crate::serial_write_hex(report.drift_ns);
+    crate::serial_write(" ns (threshold=");
+    crate::serial_write_hex(DRIFT_THRESHOLD_NS);
+    crate::serial_write(" ns)\n");
+    crate::serial_write("[TSC DRIFT] TSC freq=");
+    crate::serial_write_hex(tsc_freq);
+    crate::serial_write(" Hz\n");
 }

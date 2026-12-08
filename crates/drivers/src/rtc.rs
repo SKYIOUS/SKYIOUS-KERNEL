@@ -75,7 +75,8 @@ fn days_from_ymd(year: u64, month: u64, day: u64) -> u64 {
     let yoe = y - era * 400;
     let doy = (153 * (m - 3) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe
+    // The civil-day sum counts from 0000-03-01; 719468 days bring it to 1970-01-01.
+    era * 146097 + doe - 719_468
 }
 
 /// Initialize RTC with error handling

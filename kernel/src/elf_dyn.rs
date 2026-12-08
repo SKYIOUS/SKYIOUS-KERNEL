@@ -121,7 +121,11 @@ fn map_lib_segments(
                                 .map_err(|_| "Failed to map lib page")?
                                 .flush();
                         }
-                        crate::memory::frame_info::increment(f.start_address());
+                        crate::memory::frame_info::increment(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                f.start_address().as_u64(),
+                            ),
+                        );
                         f
                     }
                 };

@@ -40,6 +40,13 @@ pub fn get_ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
+/// Override the tick counter for self-tests that need non-degenerate time math.
+/// The suite runs before interrupts are enabled, so the real counter never moves.
+#[cfg(feature = "self_test")]
+pub fn set_ticks_for_test(ticks: u64) {
+    TICKS.store(ticks, Ordering::Release);
+}
+
 /// Single owner of the 100Hz tick counter for the whole kernel image.
 ///
 /// Crates (`vahi-net`, `vahi-task`, `vahi-drivers`, `vahi-vfs`, `vahi-apic`)

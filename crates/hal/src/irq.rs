@@ -74,3 +74,56 @@ pub fn eoi(vector: IrqVector) {
         ctrl.eoi(vector);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    struct FakeController {
+        eoi_total: AtomicU64,
+        id: u32,
+    }
+
+    impl InterruptController for FakeController {
+        fn eoi(&self, vector: IrqVector) {
+            self.eoi_total.fetch_add(vector as u64, Ordering::SeqCst);
+        }
+        fn mask_irq(&self, _irq: u8, _masked: bool) {}
+        fn route_pci_irq(&self, _bus: u8, _device: u8, _pin: u8, _vector: IrqVector) {}
+        fn set_affinity(&self, _vector: IrqVector, _cpu_mask: u64) {}
+        fn controller_id(&self) -> u32 {
+            self.id
+        }
+        unsafe fn enable_cpu(&self) {}
+    }
+
+    /// One test: the registered controller is process-global state.
+    #[test]
+    fn controller_registration_and_eoi_forwarding() {
+        eoi(9);
+        assert!(
+            get_controller().is_none(),
+            "no controller is registered before one is supplied"
+        );
+
+        let ctrl = Arc::new(FakeController {
+            eoi_total: AtomicU64::new(0),
+            id: 0x5A5,
+        });
+        register_controller(ctrl.clone());
+
+        let got = get_controller().expect("controller must stay registered");
+        assert_eq!(got.controller_id(), 0x5A5);
+
+        eoi(3);
+        eoi(4);
+        assert_eq!(
+            ctrl.eoi_total.load(Ordering::SeqCst),
+            7,
+            "eoi must forward the vector to the registered controller"
+        );
+    }
+}

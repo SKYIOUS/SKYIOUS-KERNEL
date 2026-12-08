@@ -311,7 +311,13 @@ fn read_user_string(ptr: *const u8, max: usize) -> Result<String, errno::Errno> 
     // and proper null-termination enforcement.
     match unsafe { crate::syscalls::user_access::read_user_string(ptr, max) } {
         Ok(s) => Ok(s),
-        Err(()) => Err(errno::Errno::EFAULT),
+        Err(crate::syscalls::user_access::UserStringError::Fault) => Err(errno::Errno::EFAULT),
+        Err(crate::syscalls::user_access::UserStringError::NoNul) => {
+            Err(errno::Errno::ENAMETOOLONG)
+        }
+        Err(crate::syscalls::user_access::UserStringError::InvalidUtf8) => {
+            Err(errno::Errno::EFAULT)
+        }
     }
 }
 

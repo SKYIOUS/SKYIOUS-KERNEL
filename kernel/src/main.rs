@@ -159,6 +159,7 @@
     clippy::manual_unwrap_or,
 )]
 
+#[cfg(not(test))]
 mod panic_handler;
 extern crate alloc;
 #[cfg(not(target_arch = "aarch64"))]
@@ -284,6 +285,7 @@ mod vga_buffer;
 mod entry;
 use entry::*;
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 /// Stack canary value for `-Z stack-protector=strong`
@@ -343,6 +345,7 @@ pub unsafe extern "C" fn _start() -> ! {
     kernel_main()
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     panic_handler::handle_panic(info)

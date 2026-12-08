@@ -176,7 +176,9 @@ impl Isolate {
             for i in 0..page_count as u64 {
                 let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt + i * 4096));
                 if let Ok((frame, _flags)) = mapper.unmap(page) {
-                    crate::frame_info::decrement(frame.start_address());
+                    crate::frame_info::decrement(crate::frame_info::FrameId::from_phys(
+                        frame.start_address().as_u64(),
+                    ));
                     crate::buddy::BUDDY_ALLOCATOR.lock().deallocate_frame(frame);
                 }
             }

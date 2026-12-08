@@ -79,3 +79,47 @@ pub fn set_cpu_frequency(freq_hz: u64) -> Result<(), &'static str> {
     platform.cpu_freq_hz = freq_hz;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test: `PLATFORM` is process-global state.
+    #[test]
+    fn platform_info_round_trip_and_frequency_floor() {
+        let unknown = get();
+        assert_eq!(unknown.cpu_count, 1, "unknown() describes a single CPU");
+        assert_eq!(unknown.cpu_freq_hz, 0);
+
+        let mut info = PlatformInfo::unknown();
+        info.arch = PlatformArch::RiscV64;
+        info.cpu_count = 7;
+        info.cpu_freq_hz = 2_400_000_000;
+        info.ram_size = 1 << 30;
+        info.has_fpu = true;
+        info.tsc_invariant = true;
+        info.boot_time_ticks = 42;
+        init(info);
+
+        let got = get();
+        assert_eq!(got.arch, PlatformArch::RiscV64);
+        assert_eq!(got.cpu_count, 7);
+        assert_eq!(got.ram_size, 1 << 30);
+        assert!(got.has_fpu);
+        assert!(!got.has_simd);
+        assert!(got.tsc_invariant);
+        assert_eq!(got.boot_time_ticks, 42);
+
+        assert_eq!(
+            set_cpu_frequency(999_999),
+            Err("CPU frequency must be at least 1 MHz")
+        );
+        assert_eq!(
+            get().cpu_freq_hz,
+            2_400_000_000,
+            "a rejected update must not store anything"
+        );
+        assert_eq!(set_cpu_frequency(1_000_000), Ok(()));
+        assert_eq!(get().cpu_freq_hz, 1_000_000);
+    }
+}

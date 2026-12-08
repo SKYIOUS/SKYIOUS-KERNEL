@@ -7,8 +7,34 @@
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use vahi_hal::sync::IrqSafeMutex as Mutex;
 
-/// Opaque physical frame identifier (page frame number).
-pub type FrameId = u64;
+/// Opaque physical frame identifier (page frame number = physical address >> 12).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct FrameId(pub u64);
+
+impl FrameId {
+    /// Create from a physical address.
+    pub fn from_phys(addr: u64) -> Self {
+        Self(addr >> 12)
+    }
+
+    /// Create from a physical frame (x86_64).
+    #[cfg(target_arch = "x86_64")]
+    pub fn from_frame<Size: ::x86_64::structures::paging::PageSize>(
+        frame: ::x86_64::structures::paging::PhysFrame<Size>,
+    ) -> Self {
+        Self(frame.start_address().as_u64() >> 12)
+    }
+
+    /// Convert back to physical address (page-aligned).
+    pub fn to_phys(self) -> u64 {
+        self.0 << 12
+    }
+
+    /// Raw PFN value.
+    pub fn as_pfn(self) -> u64 {
+        self.0
+    }
+}
 
 struct RefCountTable {
     counts: &'static [AtomicU16],
@@ -35,25 +61,22 @@ pub fn init(max_phys: u64) {
     });
 }
 
-/// Internal increment function. `frame` is a page-frame number (physical
-/// address >> 12) — already converted by the public wrappers, so index it
-/// directly. Shifting again here collapsed every 16 MiB region onto one
-/// counter, corrupting refcounts for all mappings.
+/// Internal increment function. `frame` is a page-frame number (PFN).
 fn increment_inner(frame: FrameId) {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = frame as usize;
+        let i = frame.0 as usize;
         if i < tbl.counts.len() {
             tbl.counts[i].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Internal decrement function using frame ID (page-frame number).
+/// Internal decrement function using frame ID (PFN).
 fn decrement_inner(frame: FrameId) -> u16 {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = frame as usize;
+        let i = frame.0 as usize;
         if i < tbl.counts.len() {
             let prev = tbl.counts[i].fetch_sub(1, Ordering::SeqCst);
             if prev == 1 {
@@ -66,11 +89,11 @@ fn decrement_inner(frame: FrameId) -> u16 {
     0
 }
 
-/// Internal count function using frame ID (page-frame number).
+/// Internal count function using frame ID (PFN).
 fn count_inner(frame: FrameId) -> u16 {
     let table = REFCOUNTS.lock();
     if let Some(ref tbl) = *table {
-        let i = frame as usize;
+        let i = frame.0 as usize;
         if i < tbl.counts.len() {
             return tbl.counts[i].load(Ordering::Relaxed);
         }
@@ -78,90 +101,19 @@ fn count_inner(frame: FrameId) -> u16 {
     1
 }
 
-// ── x86_64-specific API (backward compatible) ──────────────────────────
-
-#[cfg(target_arch = "x86_64")]
-/// Increment refcount for a physical address.
-pub fn increment(addr: x86_64::PhysAddr) {
-    increment_inner(addr.as_u64() >> 12);
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Decrement refcount for a physical address.
-pub fn decrement(addr: x86_64::PhysAddr) -> u16 {
-    decrement_inner(addr.as_u64() >> 12)
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Count refcount for a physical address.
-pub fn count(addr: x86_64::PhysAddr) -> u16 {
-    count_inner(addr.as_u64() >> 12)
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Increment refcount for a physical frame.
-pub fn increment_frame<Size: x86_64::structures::paging::PageSize>(
-    frame: x86_64::structures::paging::PhysFrame<Size>,
-) {
-    increment_inner(frame.start_address().as_u64() >> 12);
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Decrement refcount for a physical frame.
-pub fn decrement_frame<Size: x86_64::structures::paging::PageSize>(
-    frame: x86_64::structures::paging::PhysFrame<Size>,
-) -> u16 {
-    decrement_inner(frame.start_address().as_u64() >> 12)
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Count refcount for a physical frame.
-pub fn count_frame<Size: x86_64::structures::paging::PageSize>(
-    frame: x86_64::structures::paging::PhysFrame<Size>,
-) -> u16 {
-    count_inner(frame.start_address().as_u64() >> 12)
-}
-
-#[cfg(target_arch = "x86_64")]
-/// Drain deferred queue with buddy allocator deallocation.
-pub fn drain_deferred() {
-    use crate::buddy::BUDDY_ALLOCATOR;
-    let frames = {
-        let table = REFCOUNTS.lock();
-        if let Some(ref tbl) = *table {
-            core::mem::take(&mut *tbl.deferred.lock())
-        } else {
-            alloc::vec::Vec::new()
-        }
-    };
-    for frame_id in frames {
-        let phys = x86_64::PhysAddr::new(frame_id << 12);
-        let frame = x86_64::structures::paging::PhysFrame::<x86_64::structures::paging::Size4KiB>::containing_address(phys);
-        BUDDY_ALLOCATOR.lock().deallocate_frame(frame);
-    }
-}
-
-// ── Platform-agnostic API (for aarch64/riscv64) ────────────────────────
-
-#[cfg(not(target_arch = "x86_64"))]
-/// Increment refcount for a frame ID.
+/// Unified public API (all architectures) — takes FrameId (PFN).
 pub fn increment(frame: FrameId) {
     increment_inner(frame);
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-/// Decrement refcount for a frame ID.
 pub fn decrement(frame: FrameId) -> u16 {
     decrement_inner(frame)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-/// Count refcount for a frame ID.
 pub fn count(frame: FrameId) -> u16 {
     count_inner(frame)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
 /// Drain deferred queue with custom deallocator.
 pub fn drain_deferred<F>(mut dealloc: F)
 where
@@ -177,6 +129,64 @@ where
     };
     for frame in frames {
         dealloc(frame);
+    }
+}
+
+// ── x86_64 convenience re-exports (backward compatible) ──────────────────
+
+#[cfg(target_arch = "x86_64")]
+pub mod x86_64_api {
+    use super::*;
+    use x86_64::structures::paging::{PageSize as X86PageSize, PhysFrame as X86PhysFrame};
+    use x86_64::PhysAddr as X86PhysAddr;
+
+    /// Increment refcount for a physical address.
+    pub fn increment(addr: X86PhysAddr) {
+        super::increment(FrameId::from_phys(addr.as_u64()));
+    }
+
+    /// Decrement refcount for a physical address.
+    pub fn decrement(addr: X86PhysAddr) -> u16 {
+        super::decrement(FrameId::from_phys(addr.as_u64()))
+    }
+
+    /// Count refcount for a physical address.
+    pub fn count(addr: X86PhysAddr) -> u16 {
+        super::count(FrameId::from_phys(addr.as_u64()))
+    }
+
+    /// Increment refcount for a physical frame.
+    pub fn increment_frame<Size: X86PageSize>(frame: X86PhysFrame<Size>) {
+        super::increment(FrameId::from_frame(frame));
+    }
+
+    /// Decrement refcount for a physical frame.
+    pub fn decrement_frame<Size: X86PageSize>(frame: X86PhysFrame<Size>) -> u16 {
+        super::decrement(FrameId::from_frame(frame))
+    }
+
+    /// Count refcount for a physical frame.
+    pub fn count_frame<Size: X86PageSize>(frame: X86PhysFrame<Size>) -> u16 {
+        super::count(FrameId::from_frame(frame))
+    }
+
+    /// Drain deferred queue with buddy allocator deallocation.
+    pub fn drain_deferred() {
+        use crate::buddy::BUDDY_ALLOCATOR;
+        let frames = {
+            let table = REFCOUNTS.lock();
+            if let Some(ref tbl) = *table {
+                core::mem::take(&mut *tbl.deferred.lock())
+            } else {
+                alloc::vec::Vec::new()
+            }
+        };
+        for frame_id in frames {
+            let phys = X86PhysAddr::new(frame_id.to_phys());
+            let frame =
+                X86PhysFrame::<::x86_64::structures::paging::Size4KiB>::containing_address(phys);
+            BUDDY_ALLOCATOR.lock().deallocate_frame(frame);
+        }
     }
 }
 

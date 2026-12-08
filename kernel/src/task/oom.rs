@@ -343,10 +343,19 @@ fn kill_victim(pid: u64) {
                         ..
                     } = mapper.translate(virt)
                     {
-                        if crate::memory::frame_info::count(frame.start_address()) == 1 {
+                        if crate::memory::frame_info::count(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                frame.start_address().as_u64(),
+                            ),
+                        ) == 1
+                        {
                             if let Ok((oframe, flusher)) = mapper.unmap(page) {
                                 flusher.flush();
-                                crate::memory::frame_info::decrement(oframe.start_address());
+                                crate::memory::frame_info::decrement(
+                                    crate::memory::frame_info::FrameId::from_phys(
+                                        oframe.start_address().as_u64(),
+                                    ),
+                                );
                                 crate::memory::phys::free_frame(oframe.start_address().as_u64());
                             }
                         }

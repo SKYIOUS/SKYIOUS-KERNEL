@@ -5,9 +5,7 @@ use super::*;
 use crate::drivers::graphics::FRAMEBUFFER;
 
 #[cfg(feature = "gpu")]
-use crate::compositor::HwCompositor;
-#[cfg(feature = "gpu")]
-use crate::compositor::{DirtyRect as CompDirtyRect, GuiScene, GuiWindow};
+use crate::compositor::{GuiScene, GuiWindow, HwCompositor};
 #[cfg(feature = "gpu")]
 use core::sync::atomic::Ordering;
 
@@ -378,7 +376,7 @@ impl Compositor {
                     merge.w = (r.x + r.w).max(old_right) - merge.x;
                     merge.h = (r.y + r.h).max(old_bottom) - merge.y;
                 }
-                Some(CompDirtyRect {
+                Some(DirtyRect {
                     x: merge.x,
                     y: merge.y,
                     w: merge.w,

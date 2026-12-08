@@ -35,10 +35,9 @@ pub use flags::{kernel_flags, vdso_accumulate_preinit_flag, vdso_apply_kernel_fl
 
 #[allow(unused_imports)]
 pub use page::{
-    init_vdso, vdso_cpu_offline, vdso_get_cpu, vdso_map_cpu_page_into, vdso_map_into, vdso_page,
-    vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE, VDSO_PAGES,
-    VDSO_ASLR_MIN, VDSO_ASLR_MAX, VDSO_ASLR_BASE_MIN, VDSO_ASLR_BASE_MAX, VDSO_TOTAL_SIZE,
-    random_vdso_base,
+    init_vdso, random_vdso_base, vdso_cpu_offline, vdso_get_cpu, vdso_map_cpu_page_into,
+    vdso_map_into, vdso_page, vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE, VDSO_ASLR_BASE_MAX,
+    VDSO_ASLR_BASE_MIN, VDSO_ASLR_MAX, VDSO_ASLR_MIN, VDSO_PAGES, VDSO_TOTAL_SIZE,
 };
 
 #[allow(unused_imports)]

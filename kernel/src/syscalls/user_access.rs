@@ -6,6 +6,17 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// Error type for user string reading, distinguishing fault from "no NUL".
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UserStringError {
+    /// Invalid pointer or page fault.
+    Fault,
+    /// No null terminator within max_len.
+    NoNul,
+    /// Invalid UTF-8 sequence.
+    InvalidUtf8,
+}
+
 /// Whether the CPU supports SMAP. Initialized once at boot via CPUID.
 static HAS_SMAP: AtomicBool = AtomicBool::new(false);
 
@@ -213,30 +224,31 @@ pub unsafe fn copy_struct_to_user<T: Copy>(dst_ptr: *mut u8, src: &T) -> Result<
 }
 
 /// A wrapper for reading a string from userspace.
-/// Returns error if no null terminator is found within max_len.
+/// Returns error distinguishing fault, no NUL, and invalid UTF-8.
 pub unsafe fn read_user_string(
     ptr: *const u8,
     max_len: usize,
-) -> Result<alloc::string::String, ()> {
+) -> Result<alloc::string::String, crate::syscalls::user_access::UserStringError> {
+    use crate::syscalls::user_access::UserStringError;
     if ptr.is_null() || max_len == 0 {
-        return Err(());
+        return Err(UserStringError::Fault);
     }
 
     if !validate_ptr(ptr, max_len) {
-        return Err(());
+        return Err(UserStringError::Fault);
     }
 
     let mut buf = alloc::vec![0u8; max_len];
     if do_user_copy(buf.as_mut_ptr(), ptr, max_len) != 0 {
-        return Err(());
+        return Err(UserStringError::Fault);
     }
 
     let actual_len = match buf.iter().position(|&b| b == 0) {
         Some(pos) => pos,
-        None => return Err(()), // No null terminator within max_len
+        None => return Err(UserStringError::NoNul),
     };
     buf.truncate(actual_len);
-    alloc::string::String::from_utf8(buf).map_err(|_| ())
+    alloc::string::String::from_utf8(buf).map_err(|_| UserStringError::InvalidUtf8)
 }
 // --- Cross-crate bridge ---------------------------------------
 // `vahi_syscalls::user_access` declares these Rust-ABI symbols for `vahi-net`
@@ -261,7 +273,7 @@ pub unsafe fn vahi_kernel_copy_to_user(dst: *mut u8, src: &[u8]) -> Result<(), (
 pub unsafe fn vahi_kernel_read_user_string(
     ptr: *const u8,
     max_len: usize,
-) -> Result<alloc::string::String, ()> {
+) -> Result<alloc::string::String, crate::syscalls::user_access::UserStringError> {
     // SAFETY: same contract as `vahi_kernel_copy_from_user`.
     unsafe { read_user_string(ptr, max_len) }
 }

@@ -3,7 +3,8 @@
 use crate::selftest;
 use crate::task::scheduler::MAX_CPUS;
 use crate::vdso::{
-    read_tsc_base_seqlock, seqlock_read_pid_cpu, seqlock_read_time, vdso_get_cpu, vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE,
+    read_tsc_base_seqlock, seqlock_read_pid_cpu, seqlock_read_time, vdso_get_cpu,
+    vdso_virt_addr_for_cpu, FIXED_INIT_VDSO_BASE,
 };
 use core::sync::atomic::Ordering;
 use x86_64::structures::paging::mapper::TranslateResult;
@@ -104,8 +105,12 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
         let mut mapper =
             unsafe { proc.address_space.mapper() }.ok_or("mapping fixture mapper unavailable")?;
         let base = proc.address_space.vdso_base;
-        crate::vdso::vdso_map_into(base, &mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
-            .map_err(|_| "mapping fixture vDSO mapping failed")?;
+        crate::vdso::vdso_map_into(
+            base,
+            &mut mapper,
+            &mut crate::memory::buddy::BuddyFrameAllocator,
+        )
+        .map_err(|_| "mapping fixture vDSO mapping failed")?;
         match mapper.translate(x86_64::VirtAddr::new(vdso_vaddr)) {
             TranslateResult::Mapped { flags, .. }
                 if flags.contains(
@@ -167,8 +172,8 @@ pub fn test_vdso_getpid() -> Result<(), &'static str> {
         .expect("seqlock read failed");
 
     // Read PID from kernel authoritative state (CURRENT_PID array, updated at context switch)
-    let kernel_pid = crate::syscalls::process_lifecycle::CURRENT_PID[cpu_id]
-        .load(Ordering::Acquire);
+    let kernel_pid =
+        crate::syscalls::process_lifecycle::CURRENT_PID[cpu_id].load(Ordering::Acquire);
 
     if vdso_pid != kernel_pid {
         return Err("vDSO PID mismatch with kernel CURRENT_PID");
@@ -198,8 +203,8 @@ pub fn test_vdso_getcpu() -> Result<(), &'static str> {
     }
 
     // Compare with kernel authoritative state (CURRENT_CPU_ID array, updated at context switch)
-    let kernel_cpu = crate::syscalls::process_lifecycle::CURRENT_CPU_ID[cpu_id]
-        .load(Ordering::Acquire);
+    let kernel_cpu =
+        crate::syscalls::process_lifecycle::CURRENT_CPU_ID[cpu_id].load(Ordering::Acquire);
 
     if vdso_cpu != kernel_cpu {
         return Err("vDSO CPU mismatch with kernel CURRENT_CPU_ID");
@@ -531,7 +536,8 @@ fn map_vdso_into_as(
     crate::vdso::vdso_map_into(base, &mut mapper, fa).map_err(|_| "vdso_map_into failed")?;
 
     for cpu in 0..crate::task::scheduler::MAX_CPUS {
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(base, cpu)));
+        let page =
+            Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(base, cpu)));
         match mapper.translate(page.start_address()) {
             TranslateResult::Mapped { frame, flags, .. } => {
                 if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
@@ -618,8 +624,9 @@ pub fn test_vdso_fork_preserves_pages() -> Result<(), &'static str> {
         let mapper = unsafe { child.mapper() }.ok_or("child mapper unavailable")?;
         let base = child.vdso_base;
         for cpu in 0..MAX_CPUS {
-            let page =
-                Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(base, cpu)));
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vdso_virt_addr_for_cpu(
+                base, cpu,
+            )));
             match mapper.translate(page.start_address()) {
                 TranslateResult::Mapped { frame, flags, .. } => {
                     if frame.start_address() != parent_frames[cpu] {
@@ -1222,8 +1229,13 @@ pub fn test_vdso_migration_detection() -> Result<(), &'static str> {
     let original_cpu = vdso.cpu_id.load(Ordering::Acquire);
 
     // Verify normal read works
-    let pair = seqlock_read_pid_cpu(vdso, || (vdso.pid.load(Ordering::Relaxed), vdso.cpu_id.load(Ordering::Relaxed)))
-        .expect("initial seqlock read failed");
+    let pair = seqlock_read_pid_cpu(vdso, || {
+        (
+            vdso.pid.load(Ordering::Relaxed),
+            vdso.cpu_id.load(Ordering::Relaxed),
+        )
+    })
+    .expect("initial seqlock read failed");
     if pair.1 != cpu_id as u32 {
         return Err("initial cpu_id mismatch");
     }
@@ -1233,7 +1245,12 @@ pub fn test_vdso_migration_detection() -> Result<(), &'static str> {
     crate::vdso::vdso_update_pid_cpu(original_pid, wrong_cpu as u32);
 
     // Now read should fail validation (cpu_id in page != current CPU)
-    let pair = seqlock_read_pid_cpu(vdso, || (vdso.pid.load(Ordering::Relaxed), vdso.cpu_id.load(Ordering::Relaxed)));
+    let pair = seqlock_read_pid_cpu(vdso, || {
+        (
+            vdso.pid.load(Ordering::Relaxed),
+            vdso.cpu_id.load(Ordering::Relaxed),
+        )
+    });
     if pair.is_some() {
         // The seqlock read itself succeeds (data is consistent), but the
         // validation logic in sys_getpid/sys_getcpu should reject it.
@@ -1248,8 +1265,13 @@ pub fn test_vdso_migration_detection() -> Result<(), &'static str> {
     crate::vdso::vdso_update_pid_cpu(original_pid, original_cpu);
 
     // Verify restored
-    let pair = seqlock_read_pid_cpu(vdso, || (vdso.pid.load(Ordering::Relaxed), vdso.cpu_id.load(Ordering::Relaxed)))
-        .expect("restored seqlock read failed");
+    let pair = seqlock_read_pid_cpu(vdso, || {
+        (
+            vdso.pid.load(Ordering::Relaxed),
+            vdso.cpu_id.load(Ordering::Relaxed),
+        )
+    })
+    .expect("restored seqlock read failed");
     if pair != (original_pid, original_cpu) {
         return Err("state not restored correctly");
     }
@@ -1345,7 +1367,7 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
         let proc = current.as_ref().ok_or("no current process")?;
         let vdso_base = proc.address_space.vdso_base;
         let vdso_vaddr = vdso_virt_addr_for_cpu(vdso_base, cpu_id);
-        
+
         // SAFETY: the fixture activated this space and holds it live until return.
         let mut mapper = unsafe { proc.address_space.mapper() }.ok_or("mapper unavailable")?;
 
@@ -1363,7 +1385,7 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
         let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(VirtAddr::new(vdso_vaddr));
         let (frame, flush) = mapper.unmap(page).map_err(|_| "unmap failed")?;
         flush.flush();
-        
+
         // Drop the frame reference (the vDSO frame is pinned globally, so this is safe)
         let _ = frame;
 
@@ -1376,10 +1398,15 @@ pub fn test_vdso_page_fault_lazy_map() -> Result<(), &'static str> {
         // and the fault handler should remap it. However, in the test environment
         // we can't easily trigger a real page fault from kernel context.
         // Instead, we verify the mapping can be re-established.
-        
+
         // Re-map using the standard vDSO mapping function
-        crate::vdso::vdso_map_cpu_page_into(vdso_base, cpu_id, &mut mapper, &mut crate::memory::buddy::BuddyFrameAllocator)
-            .map_err(|_| "vdso_map_cpu_page_into failed after unmap")?;
+        crate::vdso::vdso_map_cpu_page_into(
+            vdso_base,
+            cpu_id,
+            &mut mapper,
+            &mut crate::memory::buddy::BuddyFrameAllocator,
+        )
+        .map_err(|_| "vdso_map_cpu_page_into failed after unmap")?;
 
         // Verify remapped correctly
         match mapper.translate(VirtAddr::new(vdso_vaddr)) {
