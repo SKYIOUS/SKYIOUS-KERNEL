@@ -192,8 +192,8 @@ jobs:
             exit 1
           fi
           VDSO_PASS=$(grep -Ec "^ok [0-9]+ - vdso" qemu_serial.log || true)
-          if [ "$VDSO_PASS" -lt 25 ]; then
-            echo "ERROR: Only $VDSO_PASS vDSO tests passed (expected 25+)"
+          if [ "$VDSO_PASS" -lt 40 ]; then
+            echo "ERROR: Only $VDSO_PASS vDSO tests passed (expected 40+)"
             exit 1
           fi
           echo "VDSO tests: $VDSO_PASS passed"
