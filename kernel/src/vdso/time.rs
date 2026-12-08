@@ -13,15 +13,6 @@ pub mod clock_id {
     pub const REALTIME_COARSE: u64 = 5;
     /// Custom Skyious clock: TSC-based time since boot (preserves epoch across TSC syncs).
     pub const SKYIOUS_BOOT_NS: u64 = 102;
-    /// Custom Skyious clock: kernel feature flags bitfield.
-    #[allow(dead_code)]
-    pub const SKYIOUS_KERNEL_FLAGS: u64 = 103;
-    /// Custom Skyious clock: process info (cgroup, namespaces, capabilities).
-    #[allow(dead_code)]
-    pub const SKYIOUS_PROCESS_INFO: u64 = 104;
-    /// Custom Skyious clock: vDSO ABI version (monotonic integer).
-    #[allow(dead_code)]
-    pub const SKYIOUS_VDSO_VERSION: u64 = 105;
 }
 
 /// Seqlock for the RTC sample and its counter timestamp.

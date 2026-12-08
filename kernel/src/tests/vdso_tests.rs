@@ -94,7 +94,6 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
     }
 
     // Inspect the userspace page-table entry to verify mapping
-    let vdso_vaddr = vdso_virt_addr_for_cpu(FIXED_INIT_VDSO_BASE, cpu_id);
     crate::tests::mqueue_contract::with_user_page(|_| {
         let current = crate::task::process::CURRENT_PROCESS.lock();
         let proc = current.as_ref().ok_or("mapping fixture has no process")?;
@@ -104,13 +103,15 @@ pub fn test_vdso_page_mapped() -> Result<(), &'static str> {
         // SAFETY: the fixture activated this space and holds it live until return.
         let mut mapper =
             unsafe { proc.address_space.mapper() }.ok_or("mapping fixture mapper unavailable")?;
-        let base = proc.address_space.vdso_base;
+        // This fixture has no exec loader to choose an ASLR base.
+        let base = crate::vdso::random_vdso_base();
         crate::vdso::vdso_map_into(
             base,
             &mut mapper,
             &mut crate::memory::buddy::BuddyFrameAllocator,
         )
         .map_err(|_| "mapping fixture vDSO mapping failed")?;
+        let vdso_vaddr = vdso_virt_addr_for_cpu(base, cpu_id);
         match mapper.translate(x86_64::VirtAddr::new(vdso_vaddr)) {
             TranslateResult::Mapped { flags, .. }
                 if flags.contains(
@@ -162,29 +163,29 @@ pub fn test_vdso_all_cpus_mapped() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Verify getpid fast path matches kernel authoritative state.
+/// Verify the vDSO publishes the PID of a userspace process.
 pub fn test_vdso_getpid() -> Result<(), &'static str> {
-    let cpu_id = crate::smp::get_cpu_id();
-    let vdso = vdso_get_cpu(cpu_id).expect("vDSO page not initialized");
+    crate::tests::mqueue_contract::with_user_page(|_| {
+        let pid = crate::task::process::CURRENT_PROCESS
+            .lock()
+            .as_ref()
+            .ok_or("PID fixture has no process")?
+            .id;
+        let cpu_id = crate::smp::get_cpu_id();
+        let vdso = vdso_get_cpu(cpu_id).ok_or("vDSO page not initialized")?;
+        let saved_pid = vdso.pid.load(Ordering::Acquire);
 
-    // Read PID via vDSO fast path using seqlock helper
-    let vdso_pid = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed))
-        .expect("seqlock read failed");
+        // The boot self-test runs before userspace scheduling, so publish
+        // the fixture PID using the same writer as a context switch.
+        crate::vdso::vdso_update_pid_cpu(pid, cpu_id as u32);
+        let published = seqlock_read_pid_cpu(vdso, || vdso.pid.load(Ordering::Relaxed));
+        crate::vdso::vdso_update_pid_cpu(saved_pid, cpu_id as u32);
 
-    // Read PID from kernel authoritative state (CURRENT_PID array, updated at context switch)
-    let kernel_pid =
-        crate::syscalls::process_lifecycle::CURRENT_PID[cpu_id].load(Ordering::Acquire);
-
-    if vdso_pid != kernel_pid {
-        return Err("vDSO PID mismatch with kernel CURRENT_PID");
-    }
-
-    // Also verify kernel PID is non-zero (process should be running)
-    if kernel_pid == 0 {
-        return Err("kernel CURRENT_PID is zero (not updated at context switch?)");
-    }
-
-    Ok(())
+        if pid == 0 || published != Some(pid) {
+            return Err("vDSO did not publish the userspace process PID");
+        }
+        Ok(())
+    })?
 }
 
 /// Verify getcpu fast path returns valid CPU ID.
@@ -1217,139 +1218,71 @@ pub fn test_vdso_page_permissions() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Verify CPU migration detection: vDSO page CPU ID must match current CPU.
-/// Simulates migration by temporarily changing the vDSO page's cpu_id and
-/// verifying that the seqlock read protocol detects the mismatch.
+/// Verify getpid rejects a stale vDSO snapshot attributed to another CPU.
 pub fn test_vdso_migration_detection() -> Result<(), &'static str> {
-    let cpu_id = crate::smp::get_cpu_id();
-    let vdso = vdso_get_cpu(cpu_id).expect("vDSO page not initialized");
+    use crate::syscalls::process_lifecycle::{sys_getpid, CURRENT_PID};
 
-    // Save original state
-    let original_pid = vdso.pid.load(Ordering::Acquire);
-    let original_cpu = vdso.cpu_id.load(Ordering::Acquire);
+    crate::tests::mqueue_contract::with_user_page(|_| {
+        let expected_pid = crate::task::process::CURRENT_PROCESS
+            .lock()
+            .as_ref()
+            .ok_or("migration fixture has no process")?
+            .id;
+        let cpu_id = crate::smp::get_cpu_id();
+        let vdso = vdso_get_cpu(cpu_id).ok_or("vDSO page not initialized")?;
+        let wrong_cpu = (cpu_id + 1) % MAX_CPUS;
+        let stale_pid = expected_pid + 1;
+        let cached_pid = CURRENT_PID[cpu_id].swap(0, Ordering::AcqRel);
+        let saved_pid = vdso.pid.load(Ordering::Acquire);
 
-    // Verify normal read works
-    let pair = seqlock_read_pid_cpu(vdso, || {
-        (
-            vdso.pid.load(Ordering::Relaxed),
-            vdso.cpu_id.load(Ordering::Relaxed),
-        )
-    })
-    .expect("initial seqlock read failed");
-    if pair.1 != cpu_id as u32 {
-        return Err("initial cpu_id mismatch");
-    }
+        // A consistent local snapshot is accepted when the PID cache is empty.
+        crate::vdso::vdso_update_pid_cpu(stale_pid, cpu_id as u32);
+        let local = sys_getpid();
 
-    // Simulate migration: write a different CPU ID under seqlock
-    let wrong_cpu = (cpu_id + 1) % crate::task::scheduler::MAX_CPUS;
-    crate::vdso::vdso_update_pid_cpu(original_pid, wrong_cpu as u32);
+        // The regular writer selects a page by CPU ID. Change the local page
+        // under its seqlock to simulate a snapshot from before migration.
+        crate::vdso::seqlock_write(&vdso.pid_cpu_seq, || {
+            vdso.cpu_id.store(wrong_cpu as u32, Ordering::Relaxed);
+        });
+        let migrated = sys_getpid();
 
-    // Now read should fail validation (cpu_id in page != current CPU)
-    let pair = seqlock_read_pid_cpu(vdso, || {
-        (
-            vdso.pid.load(Ordering::Relaxed),
-            vdso.cpu_id.load(Ordering::Relaxed),
-        )
-    });
-    if pair.is_some() {
-        // The seqlock read itself succeeds (data is consistent), but the
-        // validation logic in sys_getpid/sys_getcpu should reject it.
-        // Here we verify the raw data shows the migration.
-        let (_pid, cpu) = pair.unwrap();
-        if cpu != wrong_cpu as u32 {
-            return Err("migration simulation failed: cpu_id not updated");
+        crate::vdso::vdso_update_pid_cpu(saved_pid, cpu_id as u32);
+        CURRENT_PID[cpu_id].store(cached_pid, Ordering::Release);
+        if local != stale_pid || migrated != expected_pid {
+            return Err("getpid did not reject a vDSO snapshot from another CPU");
         }
-    }
-
-    // Restore original state
-    crate::vdso::vdso_update_pid_cpu(original_pid, original_cpu);
-
-    // Verify restored
-    let pair = seqlock_read_pid_cpu(vdso, || {
-        (
-            vdso.pid.load(Ordering::Relaxed),
-            vdso.cpu_id.load(Ordering::Relaxed),
-        )
-    })
-    .expect("restored seqlock read failed");
-    if pair != (original_pid, original_cpu) {
-        return Err("state not restored correctly");
-    }
-
-    crate::serial_write("[VDSO MIGRATION] migration detection validated\n");
-    Ok(())
+        Ok(())
+    })?
 }
 
-/// Verify TSC sync propagates to all online CPUs.
-/// Calls vdso_sync_tsc_across_cpus and verifies all online CPUs' tsc_base updated.
+/// Verify TSC sync refreshes the local base and propagates to every online AP.
 pub fn test_vdso_tsc_sync_propagation() -> Result<(), &'static str> {
-    let mut cpu_array = [0usize; crate::task::scheduler::MAX_CPUS];
-    let cpu_count = crate::task::scheduler::online_cpu_ids_into(&mut cpu_array);
-    let online_cpus = &cpu_array[..cpu_count];
+    let mut cpus = [0usize; MAX_CPUS];
+    let cpu_count = crate::task::scheduler::online_cpu_ids_into(&mut cpus);
+    let online_cpus = &cpus[..cpu_count];
+    if !online_cpus.contains(&crate::smp::get_cpu_id()) {
+        return Err("current CPU is missing from the online set");
+    }
 
-    // Capture tsc_base before sync for all online CPUs
-    let mut before_bases = [(0usize, 0u64); crate::task::scheduler::MAX_CPUS];
-    let mut before_count = 0usize;
+    let mut before = [0u64; MAX_CPUS];
     for &cpu_id in online_cpus {
-        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
-            if let Some(base) = read_tsc_base_seqlock(vdso) {
-                if base != 0 {
-                    before_bases[before_count] = (cpu_id, base);
-                    before_count += 1;
-                }
-            }
+        let vdso = vdso_get_cpu(cpu_id).ok_or("online CPU lacks a vDSO page")?;
+        before[cpu_id] = read_tsc_base_seqlock(vdso).ok_or("could not read initial TSC base")?;
+        if before[cpu_id] == 0 {
+            return Err("online CPU has no initial TSC base");
         }
     }
-    if before_count < 2 {
-        return Err("need at least 2 online CPUs with valid tsc_base for sync test");
-    }
 
-    // Perform TSC sync
     crate::vdso::vdso_sync_tsc_across_cpus();
 
-    // Capture tsc_base after sync
-    let mut after_bases = [(0usize, 0u64); crate::task::scheduler::MAX_CPUS];
-    let mut after_count = 0usize;
     for &cpu_id in online_cpus {
-        if let Some(vdso) = crate::vdso::vdso_get_cpu(cpu_id) {
-            if let Some(base) = read_tsc_base_seqlock(vdso) {
-                if base != 0 {
-                    after_bases[after_count] = (cpu_id, base);
-                    after_count += 1;
-                }
-            }
+        let vdso = vdso_get_cpu(cpu_id).ok_or("online CPU lacks a vDSO page")?;
+        let after = read_tsc_base_seqlock(vdso).ok_or("could not read refreshed TSC base")?;
+        if after == 0 || after == before[cpu_id] {
+            return Err("online CPU did not refresh its TSC base");
         }
     }
 
-    // Verify all CPUs that had a base before still have one, and it changed
-    let mut updated_count = 0;
-    for i in 0..before_count {
-        let (cpu_id, before_base) = before_bases[i];
-        // Find matching after entry
-        let mut found = false;
-        for j in 0..after_count {
-            if after_bases[j].0 == cpu_id {
-                found = true;
-                let after_base = after_bases[j].1;
-                if after_base == before_base {
-                    return Err("tsc_base did not change after sync on CPU");
-                }
-                updated_count += 1;
-                break;
-            }
-        }
-        if !found {
-            return Err("CPU lost tsc_base after sync");
-        }
-    }
-
-    if updated_count == 0 {
-        return Err("no CPUs updated tsc_base after sync");
-    }
-
-    crate::serial_write("[VDSO TSC SYNC] propagation verified on ");
-    crate::serial_write_hex(updated_count as u64);
-    crate::serial_write(" CPUs\n");
     Ok(())
 }
 

@@ -655,7 +655,7 @@ def main():
     skipped. Limine binaries may be downloaded and cached. --esp-size accepts
     bytes or case-insensitive K/M suffixes for KiB/MiB and is rounded up to MiB.
     Unless --no-bios is set, reserve a BIOS partition and attempt installation
-    if the Windows Limine tool is present; a nonzero status only warns.
+    with a host Limine tool; an unavailable tool or nonzero status only warns.
     --rust-builder delegates to the retired Rust builder instead.
 
     Raises:
@@ -780,24 +780,47 @@ def main():
     disk.assemble(fat32_data)
     disk.write(args.output)
 
-    # Install BIOS bootloader
+    # The binary release ships a Windows executable and portable installer source.
+    bios_installed = False
     if not args.no_bios:
-        limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
-        if os.path.exists(limine_tool):
+        if os.name == 'nt':
+            limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
+        else:
+            limine_tool = os.path.join(limine_dir, 'limine')
+            make = shutil.which('make')
+            if (
+                not os.path.isfile(limine_tool)
+                and make
+                and os.path.isfile(os.path.join(limine_dir, 'Makefile'))
+            ):
+                try:
+                    result = subprocess.run([make, 'limine'], cwd=limine_dir)
+                    if result.returncode != 0:
+                        print(f"WARNING: Building the Limine BIOS installer returned {result.returncode}")
+                        limine_tool = None
+                except OSError as exc:
+                    print(f"WARNING: Could not build the Limine BIOS installer: {exc}")
+                    limine_tool = None
+        if limine_tool and os.path.isfile(limine_tool):
             print("\nInstalling BIOS bootloader...")
-            abs_output = os.path.abspath(args.output)
-            win_path = abs_output.replace('/', '\\')
-            ret = os.system(f'"{limine_tool}" bios-install --force "{win_path}"')
-            if ret == 0:
-                print("BIOS bootloader installed!")
-            else:
-                print(f"WARNING: BIOS install returned {ret}")
+            try:
+                result = subprocess.run([os.path.abspath(limine_tool), 'bios-install', '--force', os.path.abspath(args.output)])
+                bios_installed = result.returncode == 0
+                if bios_installed:
+                    print("BIOS bootloader installed!")
+                else:
+                    print(f"WARNING: BIOS install returned {result.returncode}")
+            except OSError as exc:
+                print(f"WARNING: Could not run the Limine BIOS installer: {exc}")
+        elif limine_tool:
+            print("WARNING: No host Limine BIOS installer available. Image requires UEFI.")
 
     print(f"\nDone! Image: {os.path.abspath(args.output)}")
-    print(f"\nTo boot (UEFI):")
+    print("\nTo boot (UEFI):")
     print(f'  qemu-system-x86_64 -drive if=pflash,format=raw,file=OVMF.fd -drive format=raw,file={args.output} -serial stdio -m 512')
-    print(f"\nTo boot (BIOS):")
-    print(f'  qemu-system-x86_64 -drive format=raw,file={args.output} -serial stdio -m 512')
+    if bios_installed:
+        print("\nTo boot (BIOS):")
+        print(f'  qemu-system-x86_64 -drive format=raw,file={args.output} -serial stdio -m 512')
     print(f"\nNOTE: The Limine path boots to userspace with init forks verified.")
     print(f"      The Rust builder path (--rust-builder) is retired: its image cannot boot this kernel (FB-004).")
 

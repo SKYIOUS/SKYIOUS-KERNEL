@@ -48,7 +48,7 @@ pub fn seqlock_read<R>(seq: &AtomicU64, mut f: impl FnMut() -> R) -> Option<R> {
 ///
 /// IRQ-safe: returns immediately if writer active. For interrupt-context readers.
 #[inline]
-#[allow(dead_code)]
+#[cfg(feature = "self_test")]
 pub fn seqlock_read_irq_safe<R>(seq: &AtomicU64, f: impl FnOnce() -> R) -> Option<R> {
     let seq_val = seq.load(Ordering::Acquire);
     if seq_val & 1 != 0 {

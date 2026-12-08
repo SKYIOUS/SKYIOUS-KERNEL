@@ -36,22 +36,20 @@ struct vdso_data {
     uint32_t _pad3;
     volatile uint64_t thread_cputime_ns;   /* CLOCK_SKYIOUS_THREAD_CPUTIME (100) */
 
-    /* Kernel feature flags (read-only after boot) */
-    struct {
-        uint8_t has_avx2;
-        uint8_t has_nvme;
-        uint8_t has_xhci;
-        uint8_t has_virtio_gpu;
-        uint16_t net_stack_version;
-        uint16_t fs_features;
-        uint32_t _pad;
-    } kernel_flags;
+    volatile uint64_t kernel_flags;
 
     /* Per-process fields (updated at fork/exec/cred change) */
     volatile uint64_t process_cgroup_id;
     volatile uint64_t process_namespace_flags;
     volatile uint64_t process_cap_effective;
+    uint32_t tsc_sync_ack_count;
+    uint32_t tsc_sync_seq;
+    volatile uint32_t vdso_abi_version;
 };
+
+_Static_assert(offsetof(struct vdso_data, kernel_flags) == 0x068, "kernel_flags ABI offset");
+_Static_assert(offsetof(struct vdso_data, process_cgroup_id) == 0x070, "process info ABI offset");
+_Static_assert(offsetof(struct vdso_data, vdso_abi_version) == 0x090, "vDSO version ABI offset");
 
 /* Fixed vDSO constants (from kernel) */
 #define VDSO_BASE       0x00007FFFFFFC0000ULL
@@ -320,14 +318,9 @@ int clock_gettime(int clock_id, struct timespec *tp) {
 
         case 103: /* CLOCK_SKYIOUS_KERNEL_FLAGS */ {
             /* SKYIOUS-native: kernel feature flags */
-            uint64_t sec = vdso->kernel_flags.has_avx2 |
-                          (vdso->kernel_flags.has_nvme << 1) |
-                          (vdso->kernel_flags.has_xhci << 2) |
-                          (vdso->kernel_flags.has_virtio_gpu << 3);
-            uint32_t nsec = ((uint32_t)vdso->kernel_flags.net_stack_version << 16) |
-                           vdso->kernel_flags.fs_features;
-            tp->tv_sec = (long)sec;
-            tp->tv_nsec = (long)nsec;
+            uint64_t flags = __atomic_load_n(&vdso->kernel_flags, __ATOMIC_ACQUIRE);
+            tp->tv_sec = (long)(flags & 0xFFFFFFFF);
+            tp->tv_nsec = (long)(flags >> 32);
             return 0;
         }
 

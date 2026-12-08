@@ -382,7 +382,8 @@ pub fn vdso_test_read_tsc() -> (u32, u32) {
 /// Removes the page mapping from all address spaces and decrements frame refcount.
 /// Returns the released frame for the caller to return to the frame allocator.
 /// Safe to call multiple times (idempotent).
-#[allow(dead_code)]
+// ponytail: Remove this expectation when the CPU hotplug path calls the cleanup hook.
+#[expect(dead_code, reason = "CPU hotplug is not wired up yet")]
 pub fn vdso_cpu_offline(cpu_id: usize) -> Option<PhysFrame<Size4KiB>> {
     if cpu_id >= crate::task::scheduler::MAX_CPUS {
         return None;
