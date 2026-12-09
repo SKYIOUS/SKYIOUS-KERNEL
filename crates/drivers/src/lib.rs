@@ -131,27 +131,65 @@ pub fn serial_write(msg: &str) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub fn serial_write(_msg: &str) {
-    // No-op on non-x86_64
+#[cfg(target_arch = "aarch64")]
+pub fn serial_write(msg: &str) {
+    // QEMU virt maps the PL011 data register at 0x0900_0000.
+    // PL011 register offsets: DR=0x00, FR=0x18 (flags), FR.TXFF=bit 5
+    const UART_DR: *mut u8 = 0x0900_0000 as *mut u8;
+    const UART_FR: *const u8 = 0x0900_0018 as *const u8;
+    for &b in msg.as_bytes() {
+        // Wait for TX FIFO not full (FR.TXFF = bit 5)
+        // SAFETY: PL011 FR is a mapped MMIO register on the QEMU virt platform.
+        while unsafe { core::ptr::read_volatile(UART_FR) } & (1 << 5) != 0 {
+            core::hint::spin_loop();
+        }
+        // SAFETY: PL011 DR is a mapped MMIO register on the QEMU virt platform;
+        // byte writes land in the transmit FIFO.
+        unsafe { core::ptr::write_volatile(UART_DR, b) };
+    }
 }
+
+#[cfg(target_arch = "riscv64")]
+pub fn serial_write(msg: &str) {
+    // QEMU virt maps the 16550 transmit holding register at 0x1000_0000.
+    // 16550 register offsets: THR=0x00, LSR=0x05 (line status), LSR.THRE=bit 5
+    const UART_THR: *mut u8 = 0x1000_0000 as *mut u8;
+    const UART_LSR: *const u8 = 0x1000_0005 as *const u8;
+    for &b in msg.as_bytes() {
+        // Wait for THR empty (LSR.THRE = bit 5)
+        // SAFETY: 16550 LSR is a mapped MMIO register on the QEMU virt platform.
+        while unsafe { core::ptr::read_volatile(UART_LSR) } & (1 << 5) == 0 {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the 16550 THR is a mapped MMIO register on the QEMU virt
+        // platform; byte writes land in the transmit FIFO.
+        unsafe { core::ptr::write_volatile(UART_THR, b) };
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
+pub fn serial_write(_msg: &str) {}
 
 #[cfg(target_arch = "x86_64")]
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => {
+    ($($arg:tt)*) => {{
         let _s = alloc::format!($($arg)*);
         $crate::serial_write(&_s);
-    };
+    }};
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[macro_export]
 macro_rules! print {
-    ($($arg:tt)*) => {
+    ($($arg:tt)*) => {{
         let _s = alloc::format!($($arg)*);
         $crate::serial_write(&_s);
-    };
+    }};
 }
 
 #[cfg(target_arch = "x86_64")]

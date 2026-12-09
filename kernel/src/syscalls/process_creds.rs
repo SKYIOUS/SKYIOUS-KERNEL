@@ -554,7 +554,7 @@ pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> u64 {
     if !has_capability(CAP_SETUID)
         && ((ruid != !0u32 && ruid != creds.uid && ruid != creds.euid && ruid != creds.suid)
             || (euid != !0u32 && euid != creds.uid && euid != creds.euid && euid != creds.suid)
-            || (suid != !0u32 && suid != creds.uid && suid != creds.euid && suid != creds.sgid))
+            || (suid != !0u32 && suid != creds.uid && suid != creds.euid && suid != creds.suid))
     {
         return errno::Errno::EPERM as u64;
     }

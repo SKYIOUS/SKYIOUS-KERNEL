@@ -47,10 +47,18 @@ pub const VDSO_TOTAL_SIZE: u64 = VDSO_MAX_CPUS * 4096;  // 32 KiB for 8 CPUs
 
 ```rust
 // In AddressSpace::new() or a new helper
-fn allocate_vdso_base() -> u64 {
+fn allocate_vdso_base(addr_space: &AddressSpace) -> Result<u64, ()> {
     let range = VDSO_ASLR_MAX - VDSO_ASLR_MIN - VDSO_TOTAL_SIZE;
-    let offset = crate::random::get_random_u64() % range;
-    (VDSO_ASLR_MIN + offset) & !0xFFF  // Page-align down
+    // Reserve the range immediately after selection to prevent ELF/stack collisions
+    for _ in 0..100 { // Bounded attempts; fail if address space is exhausted
+        let offset = crate::random::get_random_u64() % range;
+        let candidate = (VDSO_ASLR_MIN + offset) & !0xFFF;
+        // Reserve the range in the address space before loading ELF segments
+        if addr_space.reserve_vdso_range(candidate, VDSO_TOTAL_SIZE).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(())
 }
 ```
 
@@ -70,7 +78,7 @@ push_u64(crate::vdso::VDSO_BASE, &mut rsp)?;
 push_u64(self.address_space.vdso_base, &mut rsp)?;
 ```
 
-Userspace reads this at startup to find vDSO base.
+Userspace reads this at startup to find vDSO base. The auxv pointer is captured from the initial stack at process startup (in the crt0/entry shim), not by scanning `environ` at runtime — `setenv` can replace the environment array before the first vDSO call, making the scan read outside the allocation.
 
 ---
 
@@ -132,17 +140,14 @@ All kernel-side functions using `vdso_page()` or `vdso_get_cpu()` already work v
 // REMOVE:
 #define VDSO_BASE       0x00007FFFFFFC0000ULL
 
-// ADD at startup (in constructor or first call):
+// ADD at startup (in entry shim before any libc call):
+// The auxv pointer is captured from the initial stack (argc/argv/envp/auxv)
+// and passed to the library initialiser. No runtime environ scan.
 static uint64_t vdso_base = 0;
 
-static void vdso_init_base(void) {
-    if (vdso_base == 0) {
-        // Parse auxv for AT_SYSINFO_EHDR (type 33)
-        extern char **environ;
-        char **env = environ;
-        while (*env) env++;
-        env++; // Skip NULL
-        Elf64_auxv_t *auxv = (Elf64_auxv_t *)env;
+static void vdso_init_base(uint64_t auxv_ptr) {
+    if (vdso_base == 0 && auxv_ptr != 0) {
+        Elf64_auxv_t *auxv = (Elf64_auxv_t *)auxv_ptr;
         while (auxv->a_type != AT_NULL) {
             if (auxv->a_type == AT_SYSINFO_EHDR) {
                 vdso_base = auxv->a_un.a_val;
@@ -151,17 +156,35 @@ static void vdso_init_base(void) {
             auxv++;
         }
     }
+    // vdso_base is initialised before threads start; no lazy race.
 }
 ```
 
 #### Update `vdso_page_current()`:
 ```c
 static inline const struct vdso_data *vdso_page_current(void) {
-    vdso_init_base();
+    vdso_init_base(captured_auxv_ptr);
     if (vdso_base == 0) return NULL;
-    // ... rest same, use vdso_base instead of VDSO_BASE
+    // CPU selection: on x86_64 use rdtscp/IA32_TSC_AUX if the kernel
+    // populates it; otherwise fall back to getcpu(2) syscall.
+    // Validate migration by reading TSC_AUX before and after the page read;
+    // mismatch triggers retry or syscall fallback.
+    // ... use vdso_base instead of VDSO_BASE
 }
 ```
+
+#### Migration Detection Protocol (A→B→A Safe)
+
+The vDSO read protocol must detect migrations that occur *during* the page read, including A→B→A transitions where the thread migrates to CPU B and back to A while another process runs on A. The protocol:
+
+1. Read current CPU ID via `rdtscp`/`IA32_TSC_AUX` (call this `cpu_before`).
+2. Compute target page address: `vdso_base + cpu_before * 4096`.
+3. Read `pid_cpu_seq` (Acquire), then read `pid` and `cpu_id` (Relaxed), then read `pid_cpu_seq` again (Acquire).
+4. Read CPU ID again via `rdtscp`/`IA32_TSC_AUX` (call this `cpu_after`).
+5. If `cpu_before != cpu_after`, migration occurred during the read — retry from step 1 (or fall back to syscall).
+6. If `pid_cpu_seq` is even and unchanged, and `cpu_id == cpu_before == cpu_after`, the data is consistent.
+
+This protocol detects both A→B and A→B→A migrations because the CPU identity is sampled *before and after* the complete page read, not just compared against the page's stored `cpu_id` field.
 
 ---
 

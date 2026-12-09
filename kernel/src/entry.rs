@@ -16,8 +16,8 @@ pub fn oom_kill() -> ! {
 ///
 /// # Safety
 /// On x86_64, the caller must be in kernel mode with access to COM1.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn km_entry_marker() {
-    #[cfg(target_arch = "x86_64")]
     // SAFETY: the boot entry runs in kernel mode, where COM1 I/O is permitted.
     unsafe {
         core::arch::asm!(
@@ -27,6 +27,11 @@ pub unsafe fn km_entry_marker() {
             options(nostack, nomem, preserves_flags)
         );
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn km_entry_marker() {
+    // AArch64: no COM1 marker needed; serial is initialized later
 }
 
 pub fn init_serial() {
@@ -235,8 +240,19 @@ pub extern "C" fn post_kaslr_continue() -> ! {
     // schedule() returns only when the current thread is the sole runnable
     // work; the boot stack is parked at its first switch and never reaches
     // here, but kernel_main is `-> !`, so idle-wait instead of falling off.
+    #[cfg(target_arch = "x86_64")]
     loop {
         x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    #[cfg(target_arch = "aarch64")]
+    loop {
+        // SAFETY: WFE yields the CPU until an interrupt occurs.
+        unsafe { core::arch::asm!("wfe", options(nostack, nomem, preserves_flags)) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    loop {
+        // SAFETY: WFI yields the CPU until an interrupt occurs.
+        unsafe { core::arch::asm!("wfi", options(nostack, nomem, preserves_flags)) };
     }
 }
 
@@ -334,20 +350,38 @@ fn goto_late_init() -> ! {
     }
 
     task::scheduler::schedule();
+    #[cfg(target_arch = "x86_64")]
     loop {
         x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    #[cfg(target_arch = "aarch64")]
+    loop {
+        // SAFETY: WFE yields the CPU until an interrupt occurs.
+        unsafe { core::arch::asm!("wfe", options(nostack, nomem, preserves_flags)) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    loop {
+        // SAFETY: WFI yields the CPU until an interrupt occurs.
+        unsafe { core::arch::asm!("wfi", options(nostack, nomem, preserves_flags)) };
     }
 }
 
 pub(super) fn kernel_main() -> ! {
-    // SAFETY: kernel_main runs in kernel mode and can emit the COM1 marker.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") 0x3F8u16,
-            in("al") b'N',
-            options(nostack, nomem, preserves_flags)
-        );
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: kernel_main runs in kernel mode and can emit the COM1 marker.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0x3F8u16,
+                in("al") b'N',
+                options(nostack, nomem, preserves_flags)
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // AArch64: no COM1 marker needed; serial is initialized later
     }
     // Check if KASLR is already applied by comparing __kernel_start to LINK_BASE.
     // If KASLR was applied, __kernel_start will be at LINK_BASE + slide.

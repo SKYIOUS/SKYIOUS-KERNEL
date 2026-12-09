@@ -170,10 +170,27 @@ pub fn make_table_desc(next_table_pa: u64) -> u64 {
 
 /// Allocate a zeroed page for use as a page table.
 /// Returns the physical address of the new table.
+///
+/// The page tables below are addressed by physical address, so the page is
+/// taken from the kernel heap and its physical address resolved through the
+/// direct map.
 pub fn alloc_frame_pa() -> Option<u64> {
-    // Use the buddy allocator's internal allocation directly via raw access.
-    // This avoids the x86_64 crate's PhysFrame/PhysAddr types.
-    buddy_alloc_frame_raw()
+    let layout =
+        core::alloc::Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize).ok()?;
+    // SAFETY: `layout` has non-zero size. The block is deliberately leaked:
+    // a page table lives as long as the address space that references it.
+    let virt = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if virt.is_null() {
+        return None;
+    }
+    match virt_to_phys(virt as u64) {
+        Some(pa) => Some(pa),
+        None => {
+            // SAFETY: `virt` came from `alloc_zeroed` with the same `layout`.
+            unsafe { alloc::alloc::dealloc(virt, layout) };
+            None
+        }
+    }
 }
 
 /// Clone the kernel page tables into a new page table hierarchy for a process.
@@ -274,13 +291,6 @@ fn walk_or_create(table_pa: u64, index: usize, phys_offset: u64) -> Option<u64> 
         entry_ptr.write_volatile(new_desc);
         Some(new_table_pa)
     }
-}
-
-/// Allocate a zeroed page for page table use.
-/// TODO: Implement aarch64-specific frame allocation.
-fn buddy_alloc_frame_raw() -> Option<u64> {
-    // aarch64 frame allocation not yet implemented
-    None
 }
 
 /// Copy data from user space to kernel space.

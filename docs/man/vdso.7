@@ -34,30 +34,30 @@ context switches. Userspace reads use a seqlock protocol for consistency.
 The vDSO page contains the following fields (offsets from page base):
 
 .TS
-l l l.
-Offset Size Field Description
+l l l l.
+Offset	Size	Field	Description
 _
-0x000 8 seq Seqlock for time fields (even=consistent, odd=updating)
-0x008 8 monotonic_sec Monotonic clock seconds
-0x010 4 monotonic_nsec Monotonic clock nanoseconds
-0x018 8 realtime_sec Real-time clock seconds
-0x020 4 realtime_nsec Real-time clock nanoseconds
-0x028 8 tsc_freq_hz TSC frequency in Hz (read-only after init)
-0x030 4 tsc_mult TSC multiplier (read-only after init)
-0x034 4 tsc_shift TSC shift (read-only after init)
-0x038 8 tsc_base TSC base at last sync
-0x040 8 tsc_base_origin Original TSC base at boot (preserved across syncs)
-0x048 8 pid_cpu_seq Seqlock for PID/CPU fields
-0x050 8 pid Current process ID
-0x058 4 cpu_id Current CPU ID
-0x060 8 thread_cputime_ns Thread CPU time (CLOCK_SKYIOUS_THREAD_CPUTIME)
-0x068 8 kernel_flags Kernel feature flags (CLOCK_SKYIOUS_KERNEL_FLAGS)
-0x070 8 process_cgroup_id Cgroup ID (CLOCK_SKYIOUS_PROCESS_INFO)
-0x078 8 process_namespace_flags Namespace flags (CLOCK_SKYIOUS_PROCESS_INFO)
-0x080 8 process_cap_effective Effective capabilities (CLOCK_SKYIOUS_PROCESS_INFO)
-0x088 4 tsc_sync_ack_count TSC sync IPI acknowledgment count
-0x08C 4 tsc_sync_seq TSC sync sequence number
-0x090 4 vdso_abi_version vDSO ABI version (monotonic integer)
+0x000	8	seq	Seqlock for time fields (even=consistent, odd=updating)
+0x008	8	monotonic_sec	Monotonic clock seconds
+0x010	4	monotonic_nsec	Monotonic clock nanoseconds
+0x018	8	realtime_sec	Real-time clock seconds
+0x020	4	realtime_nsec	Real-time clock nanoseconds
+0x028	8	tsc_freq_hz	TSC frequency in Hz (read-only after init)
+0x030	4	tsc_mult	TSC multiplier (read-only after init)
+0x034	4	tsc_shift	TSC shift (read-only after init)
+0x038	8	tsc_base	TSC base at last sync
+0x040	8	tsc_base_origin	Original TSC base at boot (preserved across syncs)
+0x048	8	pid_cpu_seq	Seqlock for PID/CPU fields
+0x050	8	pid	Current process ID
+0x058	4	cpu_id	Current CPU ID
+0x060	8	thread_cputime_ns	Thread CPU time (CLOCK_SKYIOUS_THREAD_CPUTIME)
+0x068	8	kernel_flags	Kernel feature flags (CLOCK_SKYIOUS_KERNEL_FLAGS)
+0x070	8	process_cgroup_id	Cgroup ID (CLOCK_SKYIOUS_PROCESS_INFO)
+0x078	8	process_namespace_flags	Namespace flags (CLOCK_SKYIOUS_PROCESS_INFO)
+0x080	8	process_cap_effective	Effective capabilities (CLOCK_SKYIOUS_PROCESS_INFO)
+0x088	4	tsc_sync_ack_count	TSC sync IPI acknowledgment count
+0x08C	4	tsc_sync_seq	TSC sync sequence number
+0x090	4	vdso_abi_version	vDSO ABI version (monotonic integer)
 .TE
 
 .SH CLOCK IDS
@@ -65,24 +65,32 @@ The following clock IDs are supported via vDSO fast path:
 
 .TS
 l l l l.
-ID Name Fast Path Notes
+ID	Name	Fast Path	Notes
 _
-0 CLOCK_REALTIME Yes TSC + cached RTC interpolation
-1 CLOCK_MONOTONIC Yes TSC-based (invariant)
-5 CLOCK_REALTIME_COARSE Yes 10ms resolution, cached realtime
-6 CLOCK_MONOTONIC_COARSE Yes 10ms resolution, tick-based
-7 CLOCK_BOOTTIME Yes Same as MONOTONIC
-4 CLOCK_MONOTONIC_RAW Yes Same as MONOTONIC
-100 CLOCK_SKYIOUS_THREAD_CPUTIME No Syscall fallback (omits running slice)
-101 CLOCK_SKYIOUS_SCHED_DEADLINE No Syscall fallback
-102 CLOCK_SKYIOUS_BOOT_NS Yes TSC + tsc_base_origin (preserved across syncs)
-103 CLOCK_SKYIOUS_KERNEL_FLAGS Yes Direct atomic load
-104 CLOCK_SKYIOUS_PROCESS_INFO Yes Direct atomic loads
-105 CLOCK_SKYIOUS_VDSO_VERSION Yes Direct atomic load (ABI version)
+0	CLOCK_REALTIME	Yes	Cached realtime fields, written once per 100 Hz tick
+1	CLOCK_MONOTONIC	Yes	Cached monotonic fields, written once per 100 Hz tick
+5	CLOCK_REALTIME_COARSE	Yes	Cached realtime fields rounded down to 10 ms
+6	CLOCK_MONOTONIC_COARSE	Yes	Cached monotonic fields rounded down to 10 ms
+7	CLOCK_BOOTTIME	Yes	Same fields as MONOTONIC
+4	CLOCK_MONOTONIC_RAW	Yes	Same fields as MONOTONIC
+100	CLOCK_SKYIOUS_THREAD_CPUTIME	No	No userspace case; \fBsys_clock_gettime\fR has no case either, so the call returns EINVAL
+101	CLOCK_SKYIOUS_SCHED_DEADLINE	No	No userspace case; \fBsys_clock_gettime\fR has no case either, so the call returns EINVAL
+102	CLOCK_SKYIOUS_BOOT_NS	Yes	TSC read plus fixed-point multiply-shift against tsc_base_origin
+103	CLOCK_SKYIOUS_KERNEL_FLAGS	Yes	Direct atomic load
+104	CLOCK_SKYIOUS_PROCESS_INFO	Yes	Direct atomic loads
+105	CLOCK_SKYIOUS_VDSO_VERSION	Yes	Direct atomic load (ABI version); also implemented in \fBsys_clock_gettime\fR
 .TE
 
 Clocks 2 (CLOCK_PROCESS_CPUTIME_ID) and 3 (CLOCK_THREAD_CPUTIME_ID)
-always use syscall fallback.
+always use syscall fallback and are implemented in \fBsys_clock_gettime\fR.
+.PP
+Clocks 100-104 have cases only in the kernel-internal
+\fBsys_clock_gettime_kernel\fR. The userspace-facing \fBsys_clock_gettime\fR
+has no case for them, so a call that reaches the syscall path returns EINVAL:
+vdso_libc implements 102-104 in userspace, and any fallback for 100-104
+(either an explicit one, as for 100 and 101, or a page that cannot be read)
+fails instead of falling through. 105 is the only SKYIOUS clock implemented on
+both paths.
 
 .SH SEQLK PROTOCOL
 Two independent seqlocks protect different field groups:
@@ -140,10 +148,10 @@ vdso_page(cpu_id) = AT_SYSINFO_EHDR + cpu_id * 4096
 
 .SH TSC TIME CALCULATION
 .nf
-.elapsed = rdtsc() - tsc_base
-.ns = (elapsed * tsc_mult) >> tsc_shift
-.sec = ns / 1e9
-.nsec = ns % 1e9
+elapsed = rdtsc() - tsc_base
+ns = (elapsed * tsc_mult) >> tsc_shift
+sec = ns / 1e9
+nsec = ns % 1e9
 .fi
 
 For CLOCK_REALTIME, the kernel caches a consistent (RTC sec, RTC nsec, TSC

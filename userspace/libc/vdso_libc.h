@@ -4,8 +4,9 @@
  * This is a minimal libc wrapper that uses vDSO as the PRIMARY ABI.
  * Syscalls are ONLY used as fallback when vDSO is unavailable.
  *
- * Compile: gcc -static -nostdlib -nostartfiles -D VDSO_LIBC_TEST -o vdso_libc_test vdso_libc.c vdso_libc_test.c
- * Run in Vahi kernel: ./vdso_libc_test
+ * Build (freestanding, no libc startup):
+ *   cc -std=c11 -ffreestanding -nostdlib -nostartfiles -T vdso_test.ld \
+ *      -DVDSO_LIBC_TEST -o vdso_libc_test vdso_libc.c vdso_libc_test.c
  *
  * Design principle: vDSO is the PRIMARY ABI, syscalls are fallback only.
  * This is the opposite of Linux where syscalls are primary and vDSO is an optimization.
@@ -15,6 +16,7 @@
 #define VDSO_LIBC_H
 
 #include <stdint.h>
+#include <stddef.h> /* offsetof */
 
 /* auxv types (normally from elf.h) */
 typedef struct {
@@ -30,50 +32,59 @@ struct timespec {
     long tv_nsec;
 };
 
-/* vDSO data structure (matches kernel's VdsoData) - internal, not exposed */
-/* Per-process vDSO base is discovered via AT_SYSINFO_EHDR auxv entry */
-
+/*
+ * The one definition of the kernel ABI page (kernel/src/vdso/data.rs).
+ * Field order and widths are the published contract: the offset assertions
+ * below must stay in step with the kernel's own `offset_of!` assertions.
+ */
 struct vdso_data {
-    volatile uint64_t seq;
-    volatile uint64_t monotonic_sec;
-    volatile uint32_t monotonic_nsec;
+    volatile uint64_t seq;                  /* 0x000: time seqlock */
+    volatile uint64_t monotonic_sec;        /* 0x008 */
+    volatile uint32_t monotonic_nsec;       /* 0x010 */
     uint32_t _pad1;
-    volatile uint64_t realtime_sec;
-    volatile uint32_t realtime_nsec;
+    volatile uint64_t realtime_sec;         /* 0x018 */
+    volatile uint32_t realtime_nsec;        /* 0x020 */
     uint32_t _pad2;
-    volatile uint64_t tsc_freq_hz;
-    uint32_t tsc_mult;
-    uint32_t tsc_shift;
-    volatile uint64_t tsc_base;
-    volatile uint64_t tsc_base_origin;
-    volatile uint64_t pid_cpu_seq;
-    volatile uint64_t pid;
-    volatile uint32_t cpu_id;
+    volatile uint64_t tsc_freq_hz;          /* 0x028 */
+    uint32_t tsc_mult;                      /* 0x030 */
+    uint32_t tsc_shift;                     /* 0x034 */
+    volatile uint64_t tsc_base;             /* 0x038 */
+    volatile uint64_t tsc_base_origin;      /* 0x040 */
+    volatile uint64_t pid_cpu_seq;          /* 0x048: pid/cpu seqlock */
+    volatile uint64_t pid;                  /* 0x050 */
+    volatile uint32_t cpu_id;               /* 0x058 */
     uint32_t _pad3;
-    volatile uint64_t thread_cputime_ns;
-    struct {
-        uint8_t has_avx2;
-        uint8_t has_nvme;
-        uint8_t has_xhci;
-        uint8_t has_virtio_gpu;
-        uint16_t net_stack_version;
-        uint16_t fs_features;
-        uint32_t _pad;
-    } kernel_flags;
-    volatile uint64_t process_cgroup_id;
-    volatile uint64_t process_namespace_flags;
-    volatile uint64_t process_cap_effective;
-    volatile uint32_t vdso_abi_version;
-    uint32_t _pad4;
+    volatile uint64_t thread_cputime_ns;    /* 0x060 */
+    volatile uint64_t kernel_flags;         /* 0x068 */
+    volatile uint64_t process_cgroup_id;    /* 0x070 */
+    volatile uint64_t process_namespace_flags; /* 0x078 */
+    volatile uint64_t process_cap_effective;   /* 0x080 */
+    volatile uint32_t tsc_sync_ack_count;   /* 0x088 */
+    volatile uint32_t tsc_sync_seq;         /* 0x08C */
+    volatile uint32_t vdso_abi_version;     /* 0x090 */
 };
 
-/* Architecture-specific timer source */
-enum vdso_timer_source {
-    VDSO_TIMER_TSC,      /* x86_64 TSC */
-    VDSO_TIMER_CNTRVCT,  /* aarch64 CNTVCT_EL0 */
-    VDSO_TIMER_RISCV,    /* riscv64 `time` CSR / CLINT mtime */
-};
+_Static_assert(offsetof(struct vdso_data, seq) == 0x000, "seq ABI offset");
+_Static_assert(offsetof(struct vdso_data, monotonic_sec) == 0x008, "monotonic_sec ABI offset");
+_Static_assert(offsetof(struct vdso_data, realtime_sec) == 0x018, "realtime_sec ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_freq_hz) == 0x028, "tsc_freq_hz ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_mult) == 0x030, "tsc_mult ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_shift) == 0x034, "tsc_shift ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_base) == 0x038, "tsc_base ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_base_origin) == 0x040, "tsc_base_origin ABI offset");
+_Static_assert(offsetof(struct vdso_data, pid_cpu_seq) == 0x048, "pid_cpu_seq ABI offset");
+_Static_assert(offsetof(struct vdso_data, pid) == 0x050, "pid ABI offset");
+_Static_assert(offsetof(struct vdso_data, cpu_id) == 0x058, "cpu_id ABI offset");
+_Static_assert(offsetof(struct vdso_data, thread_cputime_ns) == 0x060, "thread_cputime_ns ABI offset");
+_Static_assert(offsetof(struct vdso_data, kernel_flags) == 0x068, "kernel_flags ABI offset");
+_Static_assert(offsetof(struct vdso_data, process_cgroup_id) == 0x070, "process info ABI offset");
+_Static_assert(offsetof(struct vdso_data, process_namespace_flags) == 0x078, "process ns ABI offset");
+_Static_assert(offsetof(struct vdso_data, process_cap_effective) == 0x080, "process caps ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_sync_ack_count) == 0x088, "tsc_sync_ack_count ABI offset");
+_Static_assert(offsetof(struct vdso_data, tsc_sync_seq) == 0x08C, "tsc_sync_seq ABI offset");
+_Static_assert(offsetof(struct vdso_data, vdso_abi_version) == 0x090, "vDSO version ABI offset");
 
+/* Mirrors kernel/src/task/scheduler/mod.rs MAX_CPUS. */
 #define MAX_CPUS        8
 #define PAGE_SIZE       4096
 
@@ -111,6 +122,13 @@ enum vdso_timer_source {
  * Function declarations (implementations in vdso_libc.c)
  * ============================================================ */
 
+/*
+ * Locate the vDSO from the process entry stack's auxv. Must be called before
+ * the first clock/pid call; without it every call takes the syscall path
+ * (vdso_libc.c has no way to find the auxv on its own).
+ */
+void vdso_libc_init(const Elf64_auxv_t *auxv);
+
 /* vDSO Primary ABI: clock_gettime */
 int clock_gettime(int clock_id, struct timespec *tp);
 
@@ -125,5 +143,10 @@ int getcpu(unsigned *cpu, unsigned *node);
 
 /* High-resolution TSC time (SKYIOUS extension) */
 uint64_t get_time_ns_tsc(void);
+
+#ifdef VDSO_LIBC_TEST
+/* Number of calls that took the syscall fallback (test instrumentation). */
+extern volatile unsigned vdso_fallback_count;
+#endif
 
 #endif /* VDSO_LIBC_H */

@@ -20,29 +20,29 @@ their fast-path availability, and implementation details.
 
 ## SKYIOUS-Native Clocks (100+)
 
-| ID | Name | vDSO Fast Path | Source | Resolution |
-|----|------|----------------|--------|------------|
-| 100 | `CLOCK_SKYIOUS_THREAD_CPUTIME` | No | Syscall (thread_cputime_ns omits running slice) | 1 ns |
-| 101 | `CLOCK_SKYIOUS_SCHED_DEADLINE` | No | Syscall (scheduler) | N/A |
-| 102 | `CLOCK_SKYIOUS_BOOT_NS` | Yes | TSC + `tsc_base_origin` | 1 ns |
-| 103 | `CLOCK_SKYIOUS_KERNEL_FLAGS` | Yes | `kernel_flags` atomic load | N/A |
-| 104 | `CLOCK_SKYIOUS_PROCESS_INFO` | Yes | Process info atomic loads | N/A |
-| 105 | `CLOCK_SKYIOUS_VDSO_VERSION` | **Yes (P1)** | `vdso_abi_version` atomic load | N/A |
+| ID | Name | vDSO Fast Path | Source | Resolution | Notes |
+|----|------|----------------|--------|------------|-------|
+| 100 | `CLOCK_SKYIOUS_THREAD_CPUTIME` | No | Syscall fallback only | 1 ns | Userspace syscall dispatcher has no case for 100-104; returns EINVAL |
+| 101 | `CLOCK_SKYIOUS_SCHED_DEADLINE` | No | Syscall fallback only | N/A | Userspace syscall dispatcher has no case for 100-104; returns EINVAL |
+| 102 | `CLOCK_SKYIOUS_BOOT_NS` | Yes | TSC + `tsc_base_origin` | 1 ns | Implemented in userspace vdso_libc |
+| 103 | `CLOCK_SKYIOUS_KERNEL_FLAGS` | Yes | `kernel_flags` atomic load | N/A | Implemented in userspace vdso_libc |
+| 104 | `CLOCK_SKYIOUS_PROCESS_INFO` | Yes | Process info atomic loads | N/A | Implemented in userspace vdso_libc |
+| 105 | `CLOCK_SKYIOUS_VDSO_VERSION` | **Yes (P1)** | `vdso_abi_version` atomic load | N/A | Also implemented in sys_clock_gettime |
 
 ## Implementation Details
 
 ### CLOCK_REALTIME (0) — TSC + Cached RTC
 
-- **Fast path**: Reads `realtime_sec`/`realtime_nsec` from vDSO page (updated at 100 Hz by timer tick)
+- **Kernel path (sys_clock_gettime_kernel)**: Interpolates `ns = (elapsed * tsc_mult) >> tsc_shift` from the cached RTC sample; 1 ns precision.
+- **Userspace fast path (vdso_libc)**: Reads `realtime_sec`/`realtime_nsec` from vDSO page (updated at 100 Hz by timer tick). No TSC interpolation in userspace — precision is tick-granular (10 ms).
 - **Seqlock**: Protected by `seq` (even = consistent)
-- **Precision**: 1 ns (TSC interpolation between ticks)
 - **RTC sync**: Kernel caches consistent (RTC sec, RTC nsec, TSC) triple under separate seqlock (`CACHED_RTC_SEQ`). Timer tick reads this cached sample, so TSC synchronization does not step wall-clock time.
 
 ### CLOCK_MONOTONIC (1) — Pure TSC
 
-- **Fast path**: `elapsed = rdtsc() - tsc_base`; `ns = (elapsed * tsc_mult) >> tsc_shift`
+- **Kernel path (sys_clock_gettime_kernel)**: `elapsed = rdtsc() - tsc_base`; `ns = (elapsed * tsc_mult) >> tsc_shift`; 1 ns precision.
+- **Userspace fast path (vdso_libc)**: Reads `monotonic_sec`/`monotonic_nsec` from vDSO page (updated at 100 Hz by timer tick). No TSC interpolation in userspace — precision is tick-granular (10 ms).
 - **Seqlock**: Protected by `seq` (reads `monotonic_sec`/`monotonic_nsec` from vDSO page)
-- **Precision**: 1 ns
 - **Monotonic guarantee**: Never goes backward. TSC is invariant on modern x86_64.
 
 ### CLOCK_REALTIME_COARSE (5)
@@ -130,21 +130,25 @@ their fast-path availability, and implementation details.
 
 ## TSC Conversion Algorithm
 
-From Linux kernel (`arch/x86/kernel/tsc.c`):
+From Linux kernel (`arch/x86/kernel/tsc.c`); implemented in `kernel/src/vdso/page.rs`:
 
 ```c
 // mult = (1e9 << shift) / freq
-// Choose shift so mult fits in u32
-if (freq <= 1_000_000_000) {
-    shift = 0;
-    mult = 1_000_000_000 / freq;
-} else {
-    shift = 32 - fls(freq / 1_000_000_000);
-    mult = (1_000_000_000ULL << shift) / freq;
+// Choose the highest shift so mult fits in u32
+shift = 0;
+while (shift < 32) {
+    next_mult = (1_000_000_000ULL << (shift + 1)) / freq;
+    if (next_mult > 0xFFFFFFFF) break;
+    shift++;
+    mult = next_mult;
 }
+// At 800 MHz: shift=31, mult=2_684_354_560 (fits in u32).
+// Then: ns = (elapsed * mult) >> shift
 ```
 
 Then: `ns = (elapsed * mult) >> shift`
+
+At 800 MHz: shift=31, mult=2_684_354_560. One second (800_000_000 cycles) converts to 1_000_000_000 ns correctly.
 
 ## Adding New Clocks
 

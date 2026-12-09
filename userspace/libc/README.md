@@ -6,13 +6,13 @@ This is a minimal libc wrapper that demonstrates **vDSO as the PRIMARY ABI** for
 
 Unlike Linux where vDSO is an optimization (syscalls are primary, vDSO is fallback), in SKYIOUS KERNEL:
 - **vDSO is the PRIMARY ABI** - all time/PID/CPU operations use vDSO directly
-- Syscalls are ONLY used as fallback when vDSO is unavailable
+- Syscalls are used as fallback when vDSO is unavailable (freq=0, page unmapped, or migration)
 
 ## Files
 
 - `vdso_libc.c` - vDSO libc implementation (vDSO primary ABI for clock_gettime, getpid, getcpu, clock_getres)
 - `vdso_libc_test.c` - Test program demonstrating vDSO as primary ABI
-- `Makefile` - Build with musl-gcc
+- `Makefile` - Build with freestanding gcc
 
 ## Supported Clocks (vDSO Primary)
 
@@ -24,8 +24,8 @@ Unlike Linux where vDSO is an optimization (syscalls are primary, vDSO is fallba
 | `CLOCK_THREAD_CPUTIME_ID` | 3 | Thread CPU time |
 | `CLOCK_MONOTONIC_RAW` | 4 | Raw monotonic |
 | `CLOCK_BOOTTIME` | 7 | Boottime |
-| `CLOCK_SKYIOUS_THREAD_CPUTIME` | 100 | SKYIOUS: thread CPU time |
-| `CLOCK_SKYIOUS_SCHED_DEADLINE` | 101 | SKYIOUS: scheduler deadline |
+| `CLOCK_SKYIOUS_THREAD_CPUTIME` | 100 | SKYIOUS: thread CPU time (syscall fallback; no userspace case) |
+| `CLOCK_SKYIOUS_SCHED_DEADLINE` | 101 | SKYIOUS: scheduler deadline (syscall fallback; no userspace case) |
 | `CLOCK_SKYIOUS_BOOT_NS` | 102 | SKYIOUS: raw TSC ns since boot |
 | `CLOCK_SKYIOUS_KERNEL_FLAGS` | 103 | SKYIOUS: kernel feature flags |
 | `CLOCK_SKYIOUS_PROCESS_INFO` | 104 | SKYIOUS: per-process info (cgroup, namespaces, caps) |
@@ -43,7 +43,7 @@ Unlike Linux where vDSO is an optimization (syscalls are primary, vDSO is fallba
 ## Building
 
 ```bash
-# Requires musl-gcc (static linking)
+# Requires gcc (freestanding, no libc startup)
 make
 ```
 
@@ -79,8 +79,8 @@ All operations used vDSO as PRIMARY ABI!
 ## Design Principles
 
 1. **vDSO is PRIMARY** - All clock/PID/CPU operations try vDSO first
-2. **Syscalls are FALLBACK** - Only used when vDSO unavailable (freq=0, page not mapped)
-3. **No syscall overhead** for common operations in steady state
+2. **Syscalls are FALLBACK** - Used when vDSO unavailable (freq=0, page unmapped, migration)
+3. **Fast path overhead** - vDSO path avoids syscall; fallback incurs syscall cost
 4. **SKYIOUS extensions** - Native clocks for kernel flags, process info, boot time
 
 ## Architecture Support
@@ -101,7 +101,7 @@ The kernel provides:
 
 ## Testing
 
-The test program demonstrates all vDSO primary ABI functions working without syscall overhead in the common case.
+The test program demonstrates all vDSO primary ABI functions and asserts zero fallback usage.
 
 ```bash
 # In QEMU with Vahi kernel:

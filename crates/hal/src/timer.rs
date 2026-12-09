@@ -44,6 +44,14 @@ pub trait Timer: Send + Sync + 'static {
     }
 }
 
+/// Convert elapsed timer cycles to microseconds at `freq_hz`.
+///
+/// Divides by the full frequency: a truncated divisor (`freq / 1_000_000`)
+/// makes 19.2 MHz and 62.5 MHz sources run ~1 % fast.
+fn cycles_to_us(cycles: u64, freq_hz: u64) -> u64 {
+    (cycles as u128 * 1_000_000 / freq_hz as u128) as u64
+}
+
 #[cfg(target_arch = "x86_64")]
 /// TSC-based timer using the x86_64 Time Stamp Counter.
 ///
@@ -77,17 +85,30 @@ impl TscTimer {
             .store(((hi as u64) << 32) | lo as u64, Ordering::Relaxed);
     }
 
-    /// Update the TSC frequency without resetting the time base.
-    /// Useful when frequency is calibrated after initial registration.
+    /// Update the TSC frequency, rebasing the time base so `ticks()` does not
+    /// jump backwards at the change.
     pub fn set_frequency(&self, freq_hz: u64) {
-        // Relaxed is safe: synchronized via PLATFORM mutex in set_cpu_frequency()/platform::get().
-        // The caller must hold the platform lock or otherwise synchronize.
-        self.tsc_freq.store(freq_hz, Ordering::Relaxed);
+        let old = self.tsc_freq.swap(freq_hz, Ordering::Relaxed);
+        if old < 1_000_000 {
+            // No usable time base yet; init() stores `tsc_start` after this.
+            return;
+        }
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: RDTSC reads the time stamp counter into EDX:EAX.
+        // Non-privileged instruction, safe from any privilege level.
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi) };
+        let now = ((hi as u64) << 32) | lo as u64;
+        let start = self.tsc_start.load(Ordering::Relaxed);
+        let elapsed_us = now.wrapping_sub(start) as u128 * 1_000_000 / old as u128;
+        // Re-express the elapsed time in the new frequency's units and move the
+        // start forward to it, so the same instant keeps its microsecond value.
+        let new_start = now.wrapping_sub((elapsed_us * freq_hz as u128 / 1_000_000) as u64);
+        self.tsc_start.store(new_start, Ordering::Relaxed);
     }
 
     /// Get the TSC frequency in Hz.
     pub fn tsc_frequency(&self) -> u64 {
-        // Relaxed is safe: synchronized via PLATFORM mutex in set_cpu_frequency()/platform::get().
         self.tsc_freq.load(Ordering::Relaxed)
     }
 }
@@ -114,7 +135,7 @@ impl Timer for TscTimer {
         let now = ((hi as u64) << 32) | lo as u64;
         let start = self.tsc_start.load(Ordering::Relaxed);
         // freq >= 1_000_000 is guaranteed by the check above, so division is safe
-        (now.wrapping_sub(start)) / (freq / 1_000_000)
+        cycles_to_us(now.wrapping_sub(start), freq)
     }
 
     fn set_period(&self, _micros: u64) {}
@@ -226,7 +247,7 @@ impl Timer for CntrvctTimer {
         }
         let now = self.read_cntvct();
         let start = self.start_ticks.load(Ordering::Relaxed);
-        (now.wrapping_sub(start)) / (freq / 1_000_000)
+        cycles_to_us(now.wrapping_sub(start), freq)
     }
 
     fn set_period(&self, _micros: u64) {}
@@ -298,7 +319,7 @@ impl Timer for RiscvTimeTimer {
         }
         let now = self.read_time();
         let start = self.start_ticks.load(Ordering::Relaxed);
-        (now.wrapping_sub(start)) / (freq / 1_000_000)
+        cycles_to_us(now.wrapping_sub(start), freq)
     }
 
     fn set_period(&self, _micros: u64) {}
@@ -320,81 +341,6 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use std::time::{Duration, Instant};
-
-    /// Busy-wait: the TSC keeps counting while the thread sleeps too, but a
-    /// sleep can overshoot arbitrarily far on a loaded CI host.
-    fn spin(micros: u64) {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_micros(micros) {
-            core::hint::spin_loop();
-        }
-    }
-
-    fn tsc_timer(freq_hz: u64) -> TscTimer {
-        let t = TscTimer::new();
-        t.init(freq_hz);
-        t
-    }
-
-    #[test]
-    fn uncalibrated_timer_reports_zero() {
-        let t = TscTimer::new();
-        assert_eq!(t.tsc_frequency(), 0);
-        assert_eq!(t.ticks(), 0, "without a frequency there is no time base");
-    }
-
-    #[test]
-    fn init_sets_frequency_and_start_point() {
-        let t = tsc_timer(1_000_000_000);
-        assert_eq!(t.tsc_frequency(), 1_000_000_000);
-        assert_eq!(t.resolution_ns(), 1);
-
-        spin(2_000);
-        let elapsed = t.ticks();
-        // 2 ms of wall clock in microseconds, with slack for a stalled host.
-        assert!(
-            (1_000..10_000_000).contains(&elapsed),
-            "expected ~2 ms of TSC microseconds, got {elapsed}"
-        );
-
-        let again = t.ticks();
-        assert!(again >= elapsed, "ticks must not go backwards");
-    }
-
-    #[test]
-    fn frequency_floor_is_inclusive() {
-        // 1 MHz is the smallest usable frequency (divisor == 1). A `<=` at the
-        // floor would wrongly report a stopped timer.
-        let t = tsc_timer(1_000_000);
-        assert_eq!(t.tsc_frequency(), 1_000_000);
-        spin(2_000);
-        let elapsed = t.ticks();
-        assert!(
-            elapsed > 1_000,
-            "a calibrated 1 MHz timer must count, got {elapsed}"
-        );
-    }
-
-    #[test]
-    fn set_frequency_updates_without_breaking_reads() {
-        let t = tsc_timer(1_000_000_000);
-        spin(1_000);
-        t.set_frequency(2_000_000_000);
-        assert_eq!(t.tsc_frequency(), 2_000_000_000);
-        let elapsed = t.ticks();
-        assert!(
-            elapsed < 10_000_000,
-            "changing frequency must not move the time base, got {elapsed}"
-        );
-    }
-
-    #[test]
-    fn as_any_downcasts_to_tsc_timer() {
-        let t = TscTimer::new();
-        let any = t.as_any().expect("TSC timer supports downcasting");
-        assert!(any.downcast_ref::<TscTimer>().is_some());
-    }
 
     struct FixedTimer(u64);
 
@@ -414,6 +360,8 @@ mod tests {
     /// One test: `CURRENT_TIMER` is process-global state.
     #[test]
     fn global_timer_registration_and_reads() {
+        // Serialize with platform tests that also modify CURRENT_TIMER via set_cpu_frequency.
+        let _guard = crate::TEST_GLOBAL_MUTEX.lock().unwrap();
         assert_eq!(current_time_us(), 0, "no timer registered yet");
         assert!(current_timer().is_none());
         assert_eq!(get_tsc_frequency(), 0);
@@ -427,9 +375,114 @@ mod tests {
             "a timer that cannot downcast reports no TSC frequency"
         );
 
-        let tsc = Arc::new(TscTimer::new());
-        tsc.set_frequency(1_500_000_000);
-        register_timer(tsc);
-        assert_eq!(get_tsc_frequency(), 1_500_000_000);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tsc = Arc::new(TscTimer::new());
+            tsc.set_frequency(1_500_000_000);
+            register_timer(tsc);
+            assert_eq!(get_tsc_frequency(), 1_500_000_000);
+        }
+    }
+
+    #[test]
+    fn cycles_to_us_uses_full_frequency() {
+        // One second of a 19.2 MHz source is exactly 1e6 µs. Truncating the
+        // divisor to 19 MHz reported 1_010_526 µs (~1.05 % fast).
+        assert_eq!(cycles_to_us(19_200_000, 19_200_000), 1_000_000);
+        assert_eq!(cycles_to_us(62_500_000, 62_500_000), 1_000_000);
+        assert_eq!(cycles_to_us(0, 1_000_000), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod tsc {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        /// Busy-wait: the TSC keeps counting while the thread sleeps too, but a
+        /// sleep can overshoot arbitrarily far on a loaded CI host.
+        fn spin(micros: u64) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(micros) {
+                core::hint::spin_loop();
+            }
+        }
+
+        fn tsc_timer(freq_hz: u64) -> TscTimer {
+            let t = TscTimer::new();
+            t.init(freq_hz);
+            t
+        }
+
+        #[test]
+        fn uncalibrated_timer_reports_zero() {
+            let t = TscTimer::new();
+            assert_eq!(t.tsc_frequency(), 0);
+            assert_eq!(t.ticks(), 0, "without a frequency there is no time base");
+        }
+
+        #[test]
+        fn init_sets_frequency_and_start_point() {
+            let t = tsc_timer(1_000_000_000);
+            assert_eq!(t.tsc_frequency(), 1_000_000_000);
+            assert_eq!(t.resolution_ns(), 1);
+
+            spin(2_000);
+            let elapsed = t.ticks();
+            // 2 ms of wall clock in microseconds, with slack for a stalled host.
+            assert!(
+                (1_000..10_000_000).contains(&elapsed),
+                "expected ~2 ms of TSC microseconds, got {elapsed}"
+            );
+
+            let again = t.ticks();
+            assert!(again >= elapsed, "ticks must not go backwards");
+        }
+
+        #[test]
+        fn frequency_floor_is_inclusive() {
+            // 1 MHz is the smallest usable frequency (divisor == 1). A `<=` at the
+            // floor would wrongly report a stopped timer.
+            let t = tsc_timer(1_000_000);
+            assert_eq!(t.tsc_frequency(), 1_000_000);
+            spin(2_000);
+            let elapsed = t.ticks();
+            assert!(
+                elapsed > 1_000,
+                "a calibrated 1 MHz timer must count, got {elapsed}"
+            );
+        }
+
+        #[test]
+        fn set_frequency_updates_without_breaking_reads() {
+            let t = tsc_timer(1_000_000_000);
+            spin(1_000);
+            t.set_frequency(2_000_000_000);
+            assert_eq!(t.tsc_frequency(), 2_000_000_000);
+            let elapsed = t.ticks();
+            assert!(
+                elapsed < 10_000_000,
+                "changing frequency must not move the time base, got {elapsed}"
+            );
+        }
+
+        #[test]
+        fn set_frequency_keeps_ticks_monotonic() {
+            let t = tsc_timer(1_000_000_000);
+            spin(5_000);
+            let before = t.ticks();
+            t.set_frequency(2_500_000_000);
+            let after = t.ticks();
+            assert!(
+                after >= before,
+                "ticks jumped backwards across a frequency change: {before} -> {after}"
+            );
+        }
+
+        #[test]
+        fn as_any_downcasts_to_tsc_timer() {
+            let t = TscTimer::new();
+            let any = t.as_any().expect("TSC timer supports downcasting");
+            assert!(any.downcast_ref::<TscTimer>().is_some());
+        }
     }
 }

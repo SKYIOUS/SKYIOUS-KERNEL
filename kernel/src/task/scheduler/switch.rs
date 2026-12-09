@@ -395,6 +395,7 @@ pub fn schedule() {
             crate::drivers::watchdog::check();
         }
 
+        #[cfg(target_arch = "x86_64")]
         crate::memory::frame_info::x86_64_api::drain_deferred();
         hlt();
     }

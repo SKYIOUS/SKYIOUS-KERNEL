@@ -292,10 +292,12 @@ const CLOCK_SKYIOUS_THREAD_CPUTIME: u64 = 100;
 
 **Why:** Distinct from standard `CLOCK_THREAD_CPUTIME_ID` (3) which requires a syscall. This clock exposes the same thread CPU time value directly in the vDSO page, enabling userspace to read it with a single memory load (no syscall, no seqlock).
 
+**Per-CPU page update semantics:** The `thread_cputime_ns` field lives in the per-CPU vDSO page. At each context switch, `prepare_switch()` calls `vdso_update_thread_cputime(cpu_id, new_thread.cpu_time_ns)` *before* the new thread resumes on that CPU. The window between storing the outgoing thread's time and the incoming thread's time is before the incoming thread runs, so userspace never observes a stale value for a running thread.
+
 **Status:** ✅ **IMPLEMENTED**
 - ✅ `thread_cputime_ns: AtomicU64` added to `VdsoData` struct in `vdso.rs`
 - ✅ `vdso_update_thread_cputime(cpu_id, ns)` function in `vdso.rs`
-- ✅ Called from `charge_cpu_time()` in `switch.rs` at context switch
+- ✅ Called from `charge_cpu_time()` in `switch.rs` at context switch (outgoing thread's time stored, then incoming thread's time stored before it runs)
 - ✅ Fast path in `sys_clock_gettime` for clock_id 100 — reads vDSO page `thread_cputime_ns` directly
 - ✅ `clock_resolution` returns 1ns for clock_id 100 (via const fn)
 - ❌ No selftest `vdso:skyious_thread_cputime`
@@ -399,14 +401,13 @@ mod vdso_benchmarks {
 // benchmarks.rs: Architecture-agnostic timer_read_ticks(), timer_freq_hz(), timer_delta_to_ns()
 ```
 
-**Status:** ✅ **IMPLEMENTED**
+**Status:** ✅ **IMPLEMENTED** (x86_64 verified; aarch64/riscv64 code paths implemented but cross-compilation not tested in CI)
 - `crates/hal/src/timer.rs`: `CntrvctTimer` (aarch64 CNTVCT_EL0), `RiscvTimeTimer` (riscv64 `time` CSR)
 - `kernel/src/arch/arch_aarch64.rs`: `init_hal_timer()` registers `CntrvctTimer`
 - `kernel/src/vdso.rs`: Architecture-agnostic `TimerSource`, `get_timer_frequency()`, `read_timer()`, `timer_delta_to_ns()`, `vdso_read_timer_ns()`
 - `kernel/src/tests/benchmarks.rs`: Architecture-agnostic `timer_read_ticks()`, `timer_freq_hz()`, `timer_delta_to_ns()`, `timer_read_ns()`
 - Functions gated with `#[cfg(not(target_arch = "x86_64"))]` to avoid dead_code on x86_64
-- Build passes for all architectures
-- Benchmarks now use architecture-agnostic timer abstraction (works on x86_64, aarch64, riscv64)
+- x86_64 build verified; aarch64/riscv64 cross-compilation not tested in CI (requires CI infrastructure update)
 
 ---
 

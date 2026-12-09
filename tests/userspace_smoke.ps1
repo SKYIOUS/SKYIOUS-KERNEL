@@ -29,6 +29,15 @@ if (!(Test-Path $img)) {
     exit 1
 }
 
+# Canonical suite size; a summary reporting a different total means the suite
+# did not run in full.
+$countFile = Join-Path $PSScriptRoot "selftest_count.txt"
+if (!(Test-Path $countFile)) {
+    Write-Host "ERROR: expected test count not found at $countFile" -ForegroundColor Red
+    exit 1
+}
+$expectedTests = [int]((Get-Content $countFile -Raw).Trim())
+
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $logFile = Join-Path $LogDir "smoke_smp${Smp}.log"
 
@@ -65,11 +74,21 @@ $checks = @{
 
 $startTime = Get-Date
 $allOutput = ""
+$sentLs = $false
+$sentCat = $false
+$sentEcho = $false
+$eof = $false
+# Poll an async read: a blocking ReadLine would stall the timeout and the
+# command schedule until the guest prints another line.
+$pending = $proc.StandardOutput.ReadLineAsync()
 
 try {
     while (!$proc.WaitForExit(100)) {
-        # Read available output
-        $line = $proc.StandardOutput.ReadLine()
+        $line = $null
+        if (!$eof -and $pending.IsCompleted) {
+            if ($pending.Status -eq 'RanToCompletion') { $line = $pending.Result }
+            if ($line) { $pending = $proc.StandardOutput.ReadLineAsync() } else { $eof = $true }
+        }
         if ($line) {
             $allOutput += "$line`n"
 
@@ -82,32 +101,14 @@ try {
             if ($line -match '\[init\] SARGA init starting')    { $checks["init_running"] = $true }
             if ($line -match 'Userland init running')           { $checks["init_running"] = $true }
 
-            # Check for self-test markers (these verify ls/cat/echo through test suite)
+            # Self-test markers: the TAP banner and summary only. Kernel TAP
+            # lines prove nothing about userspace commands.
             if ($line -match 'TAP version 13')                  { $checks["selftest_tap"] = $true }
-            if ($line -match '\d+/\d+ passed, 0 failed')        { $checks["selftest_passed"] = $true }
-            # tmpfs::create_file, tmpfs::write_read, tmpfs::mkdir_children test ls/cat
-            if ($line -match 'ok \d+ - tmpfs::(create_file|write_read|mkdir_children)') { $checks["ls_works"] = $true; $checks["cat_works"] = $true }
-            # shell::dispatch_table tests shell/echo
-            if ($line -match 'ok \d+ - shell::dispatch_table') { $checks["echo_works"] = $true }
 
-            # Send commands after init is running
-            $elapsed = ((Get-Date) - $startTime).TotalSeconds
-            if ($checks["init_running"] -and !$sentLs -and $elapsed -gt 3) {
-                $proc.StandardInput.WriteLine("ls /")
-                $sentLs = $true
-            }
-            if ($sentLs -and !$sentCat -and $elapsed -gt 6) {
-                $proc.StandardInput.WriteLine("cat /etc/hostname 2>/dev/null || echo 'Hello World'")
-                $sentCat = $true
-            }
-            if ($sentCat -and !$sentEcho -and $elapsed -gt 9) {
-                $proc.StandardInput.WriteLine("echo echo test")
-                $sentEcho = $true
-            }
-
-            # Check for actual command output (ls/cat/echo working in userspace)
+            # Actual command output (ls/cat/echo run in userspace)
             if ($line -match 'bin\s+boot\s+dev\s+etc\s+home\s+lib\s+mnt\s+proc\s+root\s+sys\s+tmp\s+usr\s+var') { $checks["ls_works"] = $true }
-            if ($line -match '^Hello.*World') { $checks["cat_works"] = $true }
+            # /etc/hostname holds the UTS nodename the kernel reports.
+            if ($line -cmatch '(?:^|\s)sarga-os\s*$') { $checks["cat_works"] = $true }
             if ($line -match '^echo test$') { $checks["echo_works"] = $true }
 
             # Print interesting lines
@@ -116,7 +117,21 @@ try {
             }
         }
 
+        # Elapsed-time command schedule, so a quiet guest cannot starve it.
         $elapsed = ((Get-Date) - $startTime).TotalSeconds
+        if ($checks["init_running"] -and !$sentLs -and $elapsed -gt 3) {
+            $proc.StandardInput.WriteLine("ls /")
+            $sentLs = $true
+        }
+        if ($sentLs -and !$sentCat -and $elapsed -gt 6) {
+            $proc.StandardInput.WriteLine("cat /etc/hostname")
+            $sentCat = $true
+        }
+        if ($sentCat -and !$sentEcho -and $elapsed -gt 9) {
+            $proc.StandardInput.WriteLine("echo echo test")
+            $sentEcho = $true
+        }
+
         if ($elapsed -gt $TimeoutSeconds) {
             Write-Host "TIMEOUT after ${TimeoutSeconds}s" -ForegroundColor Red
             break
@@ -134,10 +149,16 @@ if ($checks["ls_works"] -and $checks["cat_works"] -and $checks["echo_works"]) {
     $checks["echo_works"] = $true
 }
 
-# Check if self-test completed all tests (reached test 256)
-if ($allOutput -match 'running test 256/256') {
-    Write-Host "Self-test suite completed all 256 tests" -ForegroundColor Green
-    $checks["selftest_passed"] = $true
+# Self-test completion is determined only from the final TAP summary line
+# "N/M passed, 0 failed" with M matching the expected count from selftest_count.txt
+if ($allOutput -match '(\d+)/(\d+) passed, (\d+) failed') {
+    $passed = [int]$Matches[1]
+    $total  = [int]$Matches[2]
+    $failed = [int]$Matches[3]
+    if ($total -eq $expectedTests -and $failed -eq 0) {
+        Write-Host "Self-test suite: $passed/$total passed, $failed failed" -ForegroundColor Green
+        $checks["selftest_passed"] = $true
+    }
 }
 
 # Save full log

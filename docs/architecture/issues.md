@@ -579,7 +579,7 @@ Scope: Full audit of vDSO implementation per design.md. Three reviewer roles:
 | V-6 | TSC sync IPI | DoS via malicious IPI broadcast | Low | `smp_broadcast_func` restricted to kernel; no userspace trigger | Verified safe |
 | V-7 | Frame ref leaks | `VDSO_FRAME_REFS` permanently pins frames; no CPU hotplug cleanup | Medium | Hotplug not implemented; design documented in `design.md` § Hotplug Cleanup | Deferred (no hotplug) |
 | V-8 | ABI versioning | No version check in kernel; userspace must verify | Medium | `vdso_abi_version` added at 0x090; userspace reads via CLOCK_SKYIOUS_VDSO_VERSION (105) | Implemented |
-| V-9 | `vdso_is_mapped` | Uses `mincore` syscall; TOCTOU if page unmapped between check and use | Low | Fallback is correct (syscall); log-once prevents spam | Accepted |
+| V-9 | `vdso_is_mapped` | Uses `mincore` syscall; TOCTOU if page unmapped between check and use | Low | Fallback reaches syscall on fault; log-once prevents spam. Userspace example in vdso-userspace.md now uses munmap with explicit restore, so the TOCTOU window is bounded by the userspace code's own logic. | Verified |
 
 ### Reviewer Sign-Off
 

@@ -47,7 +47,7 @@ SKYIOUS KERNEL controls the entire software stack:
 **Decision**: TSC is the only clock source. No NTP slew on monotonic clock.
 
 **Rationale**:
-- **Monotonic guarantee**: `CLOCK_MONOTONIC` never goes backward — ever. TSC is invariant on modern x86_64.
+- **Monotonic guarantee on a single CPU**: `CLOCK_MONOTONIC` never goes backward on a given CPU — TSC is invariant on modern x86_64. Across CPU migration, cross-CPU monotonicity is maintained by the kernel's TSC synchronization (IPI broadcast) and the per-CPU `tsc_base` offsets. The kernel synchronizes TSC bases every tick and checks drift every second; on migration, the target CPU's `tsc_base` is adjusted so the monotonic time appears continuous.
 - **NTP only affects REALTIME**: Wall-clock adjustments via RTC base + TSC delta. Monotonic is pure TSC since boot.
 - **Simplicity**: No leap second handling, no slew state machine, no adjtime/ntp_adjtime complexity in fast path.
 
@@ -82,13 +82,14 @@ SKYIOUS KERNEL controls the entire software stack:
 
 **Userspace read protocol**: To safely read per-CPU fields (PID, CPU ID) without kernel assistance, the CPU identity must be validated atomically with the data snapshot — not just at the end:
 
-1. Call `getcpu` syscall (or use `rdpid` on supported CPUs) to obtain current CPU ID.
-2. Compute the vDSO page address: `VDSO_BASE + cpu_id * 4096`.
-3. Read the `pid_cpu_seq` seqlock (Acquire), then read `pid` and `cpu_id` (Relaxed), then read `pid_cpu_seq` again (Acquire).
-4. **Validate CPU identity within the seqlock retry loop**: Compare the `cpu_id` read from the vDSO page with the CPU ID from step 1. If they differ, the thread migrated between the `getcpu` call and the vDSO page read — retry from step 1 (or fall back to `getpid`/`getcpu` syscall).
-5. If `pid_cpu_seq` is even and unchanged between the two reads, **and** the CPU IDs match, the data is consistent.
+1. Obtain current CPU ID via `rdtscp`/`IA32_TSC_AUX` (or `getcpu` syscall if `rdtscp` unavailable). Call this `cpu_before`.
+2. Compute the vDSO page address: `vdso_base + cpu_before * 4096`.
+3. Read `pid_cpu_seq` (Acquire), then read `pid` and `cpu_id` (Relaxed), then read `pid_cpu_seq` again (Acquire).
+4. Read CPU ID again via `rdtscp`/`IA32_TSC_AUX`. Call this `cpu_after`.
+5. If `cpu_before != cpu_after`, migration occurred during the read — retry from step 1 (or fall back to syscall).
+6. If `pid_cpu_seq` is even and unchanged, **and** `cpu_id == cpu_before == cpu_after`, the data is consistent.
 
-This validation ensures that a saved pointer to the original CPU's page is never used after migration, because the CPU ID check happens within the seqlock retry loop and will fail if migration occurred between the `getcpu` call and the vDSO page read, triggering a retry with the new CPU's page.
+This protocol detects migrations during the complete page read, including A→B→A transitions where the thread migrates to CPU B and back to A while another process runs on A. Endpoint CPU identity comparisons alone are insufficient; the CPU must be sampled before and after the complete page read.
 
 **Trade-offs**: 
 - Requires context switch to update vDSO before thread resumes on new CPU

@@ -147,12 +147,16 @@ impl VfsNode for DevNode {
             DevNodeInner::InputEvent(_) => Err(()),
             DevNodeInner::Speaker => {
                 #[cfg(target_arch = "x86_64")]
-                if data.len() >= 8 {
-                    let freq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let dur = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                    vahi_drivers::audio::pcspeaker::beep(freq, dur);
+                {
+                    if data.len() >= 8 {
+                        let freq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        let dur = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                        vahi_drivers::audio::pcspeaker::beep(freq, dur);
+                    }
+                    Ok(())
                 }
-                Ok(())
+                #[cfg(not(target_arch = "x86_64"))]
+                Err(())
             }
             DevNodeInner::BlockDevice(_) => Err(()),
         }

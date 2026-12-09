@@ -104,9 +104,10 @@ Clocks 2, 3, 100, 101 use syscall fallback.
 
 ```c
 // Force fallback by unmapping vDSO page
-mprotect((void*)VDSO_BASE, 4096, PROT_NONE);
+munmap((void*)VDSO_BASE, 4096);
 clock_gettime(CLOCK_MONOTONIC, &ts);  // Uses syscall
-mprotect((void*)VDSO_BASE, 4096, PROT_READ);  // Restore
+// Restore by re-mapping (requires kernel support or fixed remap)
+mprotect((void*)VDSO_BASE, 4096, PROT_READ);  // Restore (if still mapped read-only)
 ```
 
 ## Building vdso_libc

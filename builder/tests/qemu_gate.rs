@@ -52,20 +52,30 @@ fn run(command: &mut Command, what: &str) -> String {
 
 #[test]
 fn tap_selftest_gate() {
-    if std::env::var_os("VAHI_QEMU_GATE").is_none() {
+    if std::env::var("VAHI_QEMU_GATE").as_deref() != Ok("1") {
         eprintln!("skipped: set VAHI_QEMU_GATE=1 to boot the kernel in QEMU");
         return;
     }
 
     let root = workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")));
     let kernel_dir = root.join("kernel");
-    let target_dir = PathBuf::from(env_or(
+    let target_dir_str = env_or(
         "VAHI_KERNEL_TARGET_DIR",
         root.join("target/qemu-gate").display().to_string(),
-    ));
+    );
+    let target_dir = if Path::new(&target_dir_str).is_absolute() {
+        PathBuf::from(target_dir_str)
+    } else {
+        kernel_dir.join(&target_dir_str).canonicalize().unwrap_or_else(|_| kernel_dir.join(target_dir_str))
+    };
     let jobs = env_or("VAHI_KERNEL_BUILD_JOBS", "8");
     let timeout = env_or("VAHI_QEMU_TIMEOUT", "120");
     let python = env_or("PYTHON", "python");
+    let python = if python == "python" && !Command::new("python").arg("--version").output().is_ok() {
+        "python3"
+    } else {
+        &python
+    };
     let cargo = env_or("CARGO", "cargo");
 
     // `cargo rustc ... -- --cap-lints=allow`: mutants routinely leave unused
@@ -95,25 +105,41 @@ fn tap_selftest_gate() {
         kernel.display()
     );
 
-    let image = target_dir.join("bootimage.bin");
+    // Use a unique image per run to avoid races when multiple gate runs share target_dir
+    let unique_image = target_dir.join(format!("bootimage_{}.bin", std::process::id()));
+    struct ImageGuard {
+        path: std::path::PathBuf,
+    }
+    impl Drop for ImageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+    let _guard = ImageGuard { path: unique_image.clone() };
+
     run(
-        Command::new(&python)
+        Command::new(python)
             .arg(root.join("builder/build_limine_image.py"))
             .arg("--kernel")
             .arg(&kernel)
             .arg("--output")
-            .arg(&image)
+            .arg(&unique_image)
             .current_dir(&root),
         "image build",
     );
 
+    let log_file = target_dir.join("qemu_gate_run.log");
     let gate = run(
-        Command::new(&python)
+        Command::new(python)
             .arg(root.join("tests/run_qemu_tests.py"))
             .arg("--image")
-            .arg(&image)
+            .arg(&unique_image)
             .args(["--timeout", &timeout])
             .args(["--qemu-extra", "-vga none"])
+            .arg("--expect-count")
+            .arg("auto")
+            .arg("--log")
+            .arg(&log_file)
             .current_dir(&root),
         "QEMU self-test gate",
     );

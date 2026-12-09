@@ -65,7 +65,7 @@ pub fn get() -> PlatformInfo {
     *PLATFORM.lock()
 }
 
-/// Update the CPU frequency in the platform info.
+/// Update the CPU frequency in the platform info and in the registered timer.
 ///
 /// This should be called after CPU frequency calibration (e.g., from TSC calibration)
 /// to keep the platform info in sync with the timer.
@@ -75,8 +75,19 @@ pub fn set_cpu_frequency(freq_hz: u64) -> Result<(), &'static str> {
     if freq_hz < 1_000_000 {
         return Err("CPU frequency must be at least 1 MHz");
     }
-    let mut platform = PLATFORM.lock();
-    platform.cpu_freq_hz = freq_hz;
+    {
+        let mut platform = PLATFORM.lock();
+        platform.cpu_freq_hz = freq_hz;
+    }
+    // Not holding the platform lock here: `current_timer` takes its own.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(tsc) = crate::timer::current_timer()
+        .as_ref()
+        .and_then(|t| t.as_any())
+        .and_then(|a| a.downcast_ref::<crate::timer::TscTimer>())
+    {
+        tsc.set_frequency(freq_hz);
+    }
     Ok(())
 }
 
@@ -87,6 +98,8 @@ mod tests {
     /// One test: `PLATFORM` is process-global state.
     #[test]
     fn platform_info_round_trip_and_frequency_floor() {
+        // Serialize with timer tests that also modify CURRENT_TIMER via set_cpu_frequency.
+        let _guard = crate::TEST_GLOBAL_MUTEX.lock().unwrap();
         let unknown = get();
         assert_eq!(unknown.cpu_count, 1, "unknown() describes a single CPU");
         assert_eq!(unknown.cpu_freq_hz, 0);

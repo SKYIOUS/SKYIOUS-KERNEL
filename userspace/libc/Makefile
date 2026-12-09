@@ -3,21 +3,22 @@
 # Requires musl-gcc (or gcc with -static and proper sysroot)
 # 
 # Usage:
-#   make                    # Build with musl-gcc
-#   make test               # Build and run in QEMU (requires built kernel image)
+#   make                    # Build with freestanding gcc
+#   make help-qemu          # Print QEMU testing instructions
 #   make clean              # Clean build artifacts
 
-CC = musl-gcc
-CFLAGS = -static -Os -Wall -Wextra -D VDSO_LIBC_TEST
+CC = gcc
+CFLAGS = -static -nostdlib -nostartfiles -ffreestanding -Os -Wall -Wextra
+LDFLAGS = -T vdso_test.ld
 TARGET = vdso_libc_test
 SRC = vdso_libc.c vdso_libc_test.c
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $@ $^
+$(TARGET): $(SRC) vdso_libc.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
 
-test: $(TARGET)
+help-qemu: $(TARGET)
 	@echo "To test in QEMU:"
 	@echo "  1. Copy $(TARGET) to ramdisk/initrd"
 	@echo "  2. Boot kernel with initrd containing $(TARGET) as /bin/init"
@@ -26,4 +27,4 @@ test: $(TARGET)
 clean:
 	rm -f $(TARGET)
 
-.PHONY: all test clean
+.PHONY: all help-qemu clean

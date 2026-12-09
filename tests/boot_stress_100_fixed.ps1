@@ -26,12 +26,14 @@ for ($i = 1; $i -le $Tries; $i++) {
         # Use direct command invocation with & operator to avoid script context issues
         $cwd = Get-Location
         Write-Host "DEBUG: cwd=$cwd" -ForegroundColor Gray
-        $result = & "C:\Windows\py.exe" -3 tests/run_qemu_tests.py --image $Image --timeout $Timeout --smp $Smp --qemu-extra "-vga none" 2>&1
+        $py = (Get-Command py -ErrorAction SilentlyContinue) -or (Get-Command python -ErrorAction SilentlyContinue) -or (Get-Command python3 -ErrorAction SilentlyContinue)
+        if (-not $py) { Write-Host "ERROR: python launcher not found on PATH" -ForegroundColor Red; $Fail++; continue }
+        $result = & $py.Source -3 tests/run_qemu_tests.py --image $Image --timeout $Timeout --smp $Smp --qemu-extra "-vga none" 2>&1
         $exitCode = $LASTEXITCODE
         Write-Host "DEBUG: type=$($result.GetType().FullName), count=$($result.Count), exitCode=$exitCode" -ForegroundColor Gray
         Write-Host "DEBUG: first line=$($result[0])" -ForegroundColor Gray
 
-        if ($result -match 'RESULT: PASS') {
+        if ($exitCode -eq 0 -and $result -match 'RESULT: PASS') {
             Write-Host "PASS" -ForegroundColor Green
             $Pass++
         }

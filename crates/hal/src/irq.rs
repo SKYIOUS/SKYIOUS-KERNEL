@@ -103,6 +103,8 @@ mod tests {
     /// One test: the registered controller is process-global state.
     #[test]
     fn controller_registration_and_eoi_forwarding() {
+        // Serialize with other tests that modify global IRQ controller state.
+        let _guard = crate::TEST_GLOBAL_MUTEX.lock().unwrap();
         eoi(9);
         assert!(
             get_controller().is_none(),
@@ -125,5 +127,10 @@ mod tests {
             7,
             "eoi must forward the vector to the registered controller"
         );
+        // Reset to avoid leaking state to other tests.
+        register_controller(Arc::new(FakeController {
+            eoi_total: AtomicU64::new(0),
+            id: 0,
+        }));
     }
 }

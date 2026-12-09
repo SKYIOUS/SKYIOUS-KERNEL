@@ -93,7 +93,13 @@ def download_limine_binaries(dest_dir: str):
     print(f"Downloading Limine v{LIMINE_VERSION} binaries...")
     print(f"  URL: {LIMINE_BINARY_URL}")
 
-    os.makedirs(dest_dir, exist_ok=True)
+    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    try:
+        # makedirs() applies its mode through umask, which can only widen nothing
+        # but can still leave the default 0o777; the cache is executed from.
+        os.chmod(dest_dir, 0o700)
+    except OSError:
+        pass
 
     # Download to a temp file
     tmp_zip = os.path.join(dest_dir, "_limine_download.zip")
@@ -163,6 +169,12 @@ def download_limine_binaries(dest_dir: str):
             print(f"  Expected at: {fpath}")
             sys.exit(1)
 
+    # Verify the archive contains a Makefile for building the native installer
+    makefile_path = os.path.join(dest_dir, "Makefile")
+    if not os.path.exists(makefile_path):
+        print(f"WARNING: Makefile not found in Limine archive at {makefile_path}")
+        print(f"  The native BIOS installer (limine/limine.exe) may not be buildable.")
+
     print(f"  Limine binaries installed to: {dest_dir}")
 
 
@@ -170,9 +182,9 @@ def find_limine_dir(explicit_path=None) -> str:
     """Locate or download Limine bootloader binaries.
 
     Search order:
-      1. Explicit --limine-dir path
-      2. $TEMP/limine-binary/
-      3. Auto-download from GitHub releases
+      1. Explicit --limine-dir path (trusted as given)
+      2. User-private cache directory (~/.cache/limine-binary/ or $XDG_CACHE_HOME/limine-binary/)
+      3. Auto-download from GitHub releases into user-private cache
     """
     if explicit_path:
         if os.path.exists(os.path.join(explicit_path, "BOOTX64.EFI")):
@@ -180,21 +192,36 @@ def find_limine_dir(explicit_path=None) -> str:
         print(f"ERROR: Limine UEFI binary not found at {explicit_path}/BOOTX64.EFI")
         sys.exit(1)
 
-    # Try common cached locations
-    temp_root = os.environ.get("TEMP", os.environ.get("TMPDIR", "/tmp"))
-    candidates = [
-        os.path.join(temp_root, "limine-binary"),
-        os.path.join(temp_root, "limine-binary", "limine-binary"),
-    ]
-    for candidate in candidates:
-        if os.path.exists(os.path.join(candidate, "BOOTX64.EFI")):
-            print(f"Using cached Limine binaries at: {candidate}")
-            return candidate
+    # User-private cache directory
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        cache_root = os.path.join(xdg_cache, "limine-binary")
+    else:
+        # Fallback to ~/.cache/limine-binary/
+        home = os.path.expanduser("~")
+        cache_root = os.path.join(home, ".cache", "limine-binary")
 
-    # Auto-download
-    dest = os.path.join(temp_root, "limine-binary")
-    download_limine_binaries(dest)
-    return dest
+    # Ensure the cache directory is user-private (mode 0o700)
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    # Verify ownership: reject if not owned by current user or group/world-writable
+    # On Windows, os.getuid() is not available; skip ownership check.
+    try:
+        st = os.stat(cache_root)
+        if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+            raise RuntimeError(f"Limine cache {cache_root} not owned by current user")
+        if (st.st_mode & 0o077) != 0:
+            raise RuntimeError(f"Limine cache {cache_root} has insecure permissions (group/world-writable)")
+    except (OSError, AttributeError):
+        pass  # On Windows, stat may not have st_uid; skip ownership check
+
+    # Try the user-private cache first
+    if os.path.exists(os.path.join(cache_root, "BOOTX64.EFI")):
+        print(f"Using cached Limine binaries at: {cache_root}")
+        return cache_root
+
+    # Auto-download into user-private cache
+    download_limine_binaries(cache_root)
+    return cache_root
 
 
 # ── FAT32 Writer ─────────────────────────────────────────────────────────────
@@ -723,12 +750,24 @@ def main():
         kernel_dir = os.path.dirname(os.path.abspath(kernel_path))
         initrd_data = build_initrd(os.path.dirname(args.output), kernel_dir)
         if initrd_data:
-            # Save initrd for future use
-            with open(args.initrd, 'wb') as f:
-                f.write(initrd_data)
-            print(f"Saved initrd to {args.initrd}")
+            # Save initrd for future use (atomic replace to avoid partial writes)
+            initrd_path = args.initrd
+            tmp_path = initrd_path + '.tmp'
+            try:
+                with open(tmp_path, 'wb') as f:
+                    f.write(initrd_data)
+                os.replace(tmp_path, initrd_path)
+                print(f"Saved initrd to {initrd_path}")
+            except OSError as exc:
+                print(f"WARNING: Failed to save initrd cache: {exc}")
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         else:
-            print("WARNING: Failed to build initrd, continuing without")
+            # No explicit --initrd was given; initrd build failure is fatal
+            print("ERROR: Failed to build initrd; cannot produce bootable image without userspace")
+            sys.exit(1)
 
     # Build limine.conf (v12+ format: entries use '/', options use 'key: value')
     limine_conf = (
@@ -783,37 +822,42 @@ def main():
     # The binary release ships a Windows executable and portable installer source.
     bios_installed = False
     if not args.no_bios:
-        if os.name == 'nt':
-            limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
+        # Require limine-bios.sys for BIOS boot
+        bios_sys_path = os.path.join(limine_dir, 'limine-bios.sys')
+        if not os.path.isfile(bios_sys_path):
+            print(f"WARNING: limine-bios.sys not found at {bios_sys_path}, BIOS boot unavailable")
         else:
-            limine_tool = os.path.join(limine_dir, 'limine')
-            make = shutil.which('make')
-            if (
-                not os.path.isfile(limine_tool)
-                and make
-                and os.path.isfile(os.path.join(limine_dir, 'Makefile'))
-            ):
-                try:
-                    result = subprocess.run([make, 'limine'], cwd=limine_dir)
-                    if result.returncode != 0:
-                        print(f"WARNING: Building the Limine BIOS installer returned {result.returncode}")
+            if os.name == 'nt':
+                limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
+            else:
+                limine_tool = os.path.join(limine_dir, 'limine')
+                make = shutil.which('make')
+                if (
+                    not os.path.isfile(limine_tool)
+                    and make
+                    and os.path.isfile(os.path.join(limine_dir, 'Makefile'))
+                ):
+                    try:
+                        result = subprocess.run([make, 'limine'], cwd=limine_dir)
+                        if result.returncode != 0:
+                            print(f"WARNING: Building the Limine BIOS installer returned {result.returncode}")
+                            limine_tool = None
+                    except OSError as exc:
+                        print(f"WARNING: Could not build the Limine BIOS installer: {exc}")
                         limine_tool = None
+            if limine_tool and os.path.isfile(limine_tool):
+                print("\nInstalling BIOS bootloader...")
+                try:
+                    result = subprocess.run([os.path.abspath(limine_tool), 'bios-install', '--force', os.path.abspath(args.output)])
+                    bios_installed = result.returncode == 0
+                    if bios_installed:
+                        print("BIOS bootloader installed!")
+                    else:
+                        print(f"WARNING: BIOS install returned {result.returncode}")
                 except OSError as exc:
-                    print(f"WARNING: Could not build the Limine BIOS installer: {exc}")
-                    limine_tool = None
-        if limine_tool and os.path.isfile(limine_tool):
-            print("\nInstalling BIOS bootloader...")
-            try:
-                result = subprocess.run([os.path.abspath(limine_tool), 'bios-install', '--force', os.path.abspath(args.output)])
-                bios_installed = result.returncode == 0
-                if bios_installed:
-                    print("BIOS bootloader installed!")
-                else:
-                    print(f"WARNING: BIOS install returned {result.returncode}")
-            except OSError as exc:
-                print(f"WARNING: Could not run the Limine BIOS installer: {exc}")
-        elif limine_tool:
-            print("WARNING: No host Limine BIOS installer available. Image requires UEFI.")
+                    print(f"WARNING: Could not run the Limine BIOS installer: {exc}")
+            else:
+                print("WARNING: No host Limine BIOS installer available. Image requires UEFI.")
 
     print(f"\nDone! Image: {os.path.abspath(args.output)}")
     print("\nTo boot (UEFI):")
@@ -895,16 +939,24 @@ def build_initrd(work_dir: str, kernel_dir: str) -> bytes:
         vdso_libc_o = os.path.join(tmpdir, 'vdso_libc.o')
         
         print(f"  Compiling vdso_libc.c with {compiler}...")
-        ret = subprocess.run([
-            compiler, *cflags,
-            '-c', vdso_libc_c, '-o', vdso_libc_o
-        ], capture_output=True, text=True)
+        try:
+            ret = subprocess.run([
+                compiler, *cflags,
+                '-c', vdso_libc_c, '-o', vdso_libc_o
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
         if ret.returncode != 0:
             print(f"  ERROR: Failed to compile vdso_libc.c: {ret.stderr}")
             return b''
         
         # Create static archive
-        ret = subprocess.run([archiver, 'rcs', vdso_libc_a, vdso_libc_o], capture_output=True, text=True)
+        try:
+            ret = subprocess.run([archiver, 'rcs', vdso_libc_a, vdso_libc_o], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run archiver {archiver}: {exc}")
+            return b''
         if ret.returncode != 0:
             print(f"  ERROR: Failed to create vdso_libc.a: {ret.stderr}")
             return b''
@@ -1016,11 +1068,15 @@ void _start(void) {
         # Compile init
         init_bin = os.path.join(tmpdir, 'init')
         print(f"  Compiling init with {compiler}...")
-        ret = subprocess.run([
-            compiler, *cflags, '-static', '-nostartfiles',
-            '-I', userspace_dir,
-            init_c, vdso_libc_a, '-o', init_bin
-        ], capture_output=True, text=True)
+        try:
+            ret = subprocess.run([
+                compiler, *cflags, '-static', '-nostartfiles',
+                '-I', userspace_dir,
+                init_c, vdso_libc_a, '-o', init_bin
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
         if ret.returncode != 0:
             print(f"  ERROR: Failed to compile init: {ret.stderr}")
             return b''
@@ -1093,18 +1149,41 @@ static int streq(const char *a, const char *b) {
 
 static int read_line(char *buf, size_t max) {
     size_t i = 0;
-    while (i < max - 1) {
+    int overlong = 0;
+    while (1) {
         char c;
         long r = syscall3(SYS_read, 0, (long)&c, 1);
         if (r <= 0) break;
-        if (c == '\\n' || c == '\\r') break;
-        buf[i++] = c;
+        if (c == '\\n' || c == '\\r') {
+            break;
+        }
+        if (i < max - 1) {
+            buf[i++] = c;
+        } else {
+            overlong = 1;
+        }
     }
     buf[i] = 0;
+    if (overlong) {
+        // First loop already consumed the overlong line through its newline.
+        // No second drain needed; just reject the line.
+        return -1; // Reject overlong line
+    }
     return i;
 }
 
 void _start(void) {
+    /* Initialize vDSO wrapper from auxv if available.
+     * Note: execve'd programs don't receive auxv directly; this is best-effort. */
+    extern char **environ;
+    if (environ) {
+        char **env = environ;
+        while (*env) env++;
+        if (*env) {
+            vdso_libc_init((const Elf64_auxv_t *)env);
+        }
+    }
+    
     puts("=== sash vDSO shell ===\\n");
     puts("Commands: help, time, pid, cpu, exit\\n");
     
@@ -1161,11 +1240,15 @@ void _start(void) {
         # Compile sash
         sash_bin = os.path.join(tmpdir, 'sash')
         print(f"  Compiling sash with {compiler}...")
-        ret = subprocess.run([
-            compiler, *cflags, '-static', '-nostartfiles',
-            '-I', userspace_dir,
-            sash_c, vdso_libc_a, '-o', sash_bin
-        ], capture_output=True, text=True)
+        try:
+            ret = subprocess.run([
+                compiler, *cflags, '-static', '-nostartfiles',
+                '-I', userspace_dir,
+                sash_c, vdso_libc_a, '-o', sash_bin
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
         if ret.returncode != 0:
             print(f"  ERROR: Failed to compile sash: {ret.stderr}")
             return b''
