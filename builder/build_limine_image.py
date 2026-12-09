@@ -42,6 +42,9 @@ import tempfile
 import shutil
 import urllib.request
 import urllib.error
+import subprocess
+import tarfile
+from typing import Optional
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -90,7 +93,13 @@ def download_limine_binaries(dest_dir: str):
     print(f"Downloading Limine v{LIMINE_VERSION} binaries...")
     print(f"  URL: {LIMINE_BINARY_URL}")
 
-    os.makedirs(dest_dir, exist_ok=True)
+    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    try:
+        # makedirs() applies its mode through umask, which can only widen nothing
+        # but can still leave the default 0o777; the cache is executed from.
+        os.chmod(dest_dir, 0o700)
+    except OSError:
+        pass
 
     # Download to a temp file
     tmp_zip = os.path.join(dest_dir, "_limine_download.zip")
@@ -160,6 +169,12 @@ def download_limine_binaries(dest_dir: str):
             print(f"  Expected at: {fpath}")
             sys.exit(1)
 
+    # Verify the archive contains a Makefile for building the native installer
+    makefile_path = os.path.join(dest_dir, "Makefile")
+    if not os.path.exists(makefile_path):
+        print(f"WARNING: Makefile not found in Limine archive at {makefile_path}")
+        print(f"  The native BIOS installer (limine/limine.exe) may not be buildable.")
+
     print(f"  Limine binaries installed to: {dest_dir}")
 
 
@@ -167,9 +182,9 @@ def find_limine_dir(explicit_path=None) -> str:
     """Locate or download Limine bootloader binaries.
 
     Search order:
-      1. Explicit --limine-dir path
-      2. $TEMP/limine-binary/
-      3. Auto-download from GitHub releases
+      1. Explicit --limine-dir path (trusted as given)
+      2. User-private cache directory (~/.cache/limine-binary/ or $XDG_CACHE_HOME/limine-binary/)
+      3. Auto-download from GitHub releases into user-private cache
     """
     if explicit_path:
         if os.path.exists(os.path.join(explicit_path, "BOOTX64.EFI")):
@@ -177,21 +192,36 @@ def find_limine_dir(explicit_path=None) -> str:
         print(f"ERROR: Limine UEFI binary not found at {explicit_path}/BOOTX64.EFI")
         sys.exit(1)
 
-    # Try common cached locations
-    temp_root = os.environ.get("TEMP", os.environ.get("TMPDIR", "/tmp"))
-    candidates = [
-        os.path.join(temp_root, "limine-binary"),
-        os.path.join(temp_root, "limine-binary", "limine-binary"),
-    ]
-    for candidate in candidates:
-        if os.path.exists(os.path.join(candidate, "BOOTX64.EFI")):
-            print(f"Using cached Limine binaries at: {candidate}")
-            return candidate
+    # User-private cache directory
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        cache_root = os.path.join(xdg_cache, "limine-binary")
+    else:
+        # Fallback to ~/.cache/limine-binary/
+        home = os.path.expanduser("~")
+        cache_root = os.path.join(home, ".cache", "limine-binary")
 
-    # Auto-download
-    dest = os.path.join(temp_root, "limine-binary")
-    download_limine_binaries(dest)
-    return dest
+    # Ensure the cache directory is user-private (mode 0o700)
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    # Verify ownership: reject if not owned by current user or group/world-writable
+    # On Windows, os.getuid() is not available; skip ownership check.
+    try:
+        st = os.stat(cache_root)
+        if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+            raise RuntimeError(f"Limine cache {cache_root} not owned by current user")
+        if (st.st_mode & 0o077) != 0:
+            raise RuntimeError(f"Limine cache {cache_root} has insecure permissions (group/world-writable)")
+    except (OSError, AttributeError):
+        pass  # On Windows, stat may not have st_uid; skip ownership check
+
+    # Try the user-private cache first
+    if os.path.exists(os.path.join(cache_root, "BOOTX64.EFI")):
+        print(f"Using cached Limine binaries at: {cache_root}")
+        return cache_root
+
+    # Auto-download into user-private cache
+    download_limine_binaries(cache_root)
+    return cache_root
 
 
 # ── FAT32 Writer ─────────────────────────────────────────────────────────────
@@ -652,7 +682,7 @@ def main():
     skipped. Limine binaries may be downloaded and cached. --esp-size accepts
     bytes or case-insensitive K/M suffixes for KiB/MiB and is rounded up to MiB.
     Unless --no-bios is set, reserve a BIOS partition and attempt installation
-    if the Windows Limine tool is present; a nonzero status only warns.
+    with a host Limine tool; an unavailable tool or nonzero status only warns.
     --rust-builder delegates to the retired Rust builder instead.
 
     Raises:
@@ -716,7 +746,28 @@ def main():
             initrd_data = f.read()
         print(f"Initrd: {len(initrd_data)} bytes from {args.initrd}")
     else:
-        print(f"WARNING: No initrd at {args.initrd}")
+        print(f"No initrd at {args.initrd}, building vDSO-enabled initrd...")
+        kernel_dir = os.path.dirname(os.path.abspath(kernel_path))
+        initrd_data = build_initrd(os.path.dirname(args.output), kernel_dir)
+        if initrd_data:
+            # Save initrd for future use (atomic replace to avoid partial writes)
+            initrd_path = args.initrd
+            tmp_path = initrd_path + '.tmp'
+            try:
+                with open(tmp_path, 'wb') as f:
+                    f.write(initrd_data)
+                os.replace(tmp_path, initrd_path)
+                print(f"Saved initrd to {initrd_path}")
+            except OSError as exc:
+                print(f"WARNING: Failed to save initrd cache: {exc}")
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        else:
+            # No explicit --initrd was given; initrd build failure is fatal
+            print("ERROR: Failed to build initrd; cannot produce bootable image without userspace")
+            sys.exit(1)
 
     # Build limine.conf (v12+ format: entries use '/', options use 'key: value')
     limine_conf = (
@@ -768,26 +819,468 @@ def main():
     disk.assemble(fat32_data)
     disk.write(args.output)
 
-    # Install BIOS bootloader
+    # The binary release ships a Windows executable and portable installer source.
+    bios_installed = False
     if not args.no_bios:
-        limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
-        if os.path.exists(limine_tool):
-            print("\nInstalling BIOS bootloader...")
-            abs_output = os.path.abspath(args.output)
-            win_path = abs_output.replace('/', '\\')
-            ret = os.system(f'"{limine_tool}" bios-install --force "{win_path}"')
-            if ret == 0:
-                print("BIOS bootloader installed!")
+        # Require limine-bios.sys for BIOS boot
+        bios_sys_path = os.path.join(limine_dir, 'limine-bios.sys')
+        if not os.path.isfile(bios_sys_path):
+            print(f"WARNING: limine-bios.sys not found at {bios_sys_path}, BIOS boot unavailable")
+        else:
+            if os.name == 'nt':
+                limine_tool = os.path.join(limine_dir, 'limine-tool-windows-x86', 'limine.exe')
             else:
-                print(f"WARNING: BIOS install returned {ret}")
+                limine_tool = os.path.join(limine_dir, 'limine')
+                make = shutil.which('make')
+                if (
+                    not os.path.isfile(limine_tool)
+                    and make
+                    and os.path.isfile(os.path.join(limine_dir, 'Makefile'))
+                ):
+                    try:
+                        result = subprocess.run([make, 'limine'], cwd=limine_dir)
+                        if result.returncode != 0:
+                            print(f"WARNING: Building the Limine BIOS installer returned {result.returncode}")
+                            limine_tool = None
+                    except OSError as exc:
+                        print(f"WARNING: Could not build the Limine BIOS installer: {exc}")
+                        limine_tool = None
+            if limine_tool and os.path.isfile(limine_tool):
+                print("\nInstalling BIOS bootloader...")
+                try:
+                    result = subprocess.run([os.path.abspath(limine_tool), 'bios-install', '--force', os.path.abspath(args.output)])
+                    bios_installed = result.returncode == 0
+                    if bios_installed:
+                        print("BIOS bootloader installed!")
+                    else:
+                        print(f"WARNING: BIOS install returned {result.returncode}")
+                except OSError as exc:
+                    print(f"WARNING: Could not run the Limine BIOS installer: {exc}")
+            else:
+                print("WARNING: No host Limine BIOS installer available. Image requires UEFI.")
 
     print(f"\nDone! Image: {os.path.abspath(args.output)}")
-    print(f"\nTo boot (UEFI):")
+    print("\nTo boot (UEFI):")
     print(f'  qemu-system-x86_64 -drive if=pflash,format=raw,file=OVMF.fd -drive format=raw,file={args.output} -serial stdio -m 512')
-    print(f"\nTo boot (BIOS):")
-    print(f'  qemu-system-x86_64 -drive format=raw,file={args.output} -serial stdio -m 512')
+    if bios_installed:
+        print("\nTo boot (BIOS):")
+        print(f'  qemu-system-x86_64 -drive format=raw,file={args.output} -serial stdio -m 512')
     print(f"\nNOTE: The Limine path boots to userspace with init forks verified.")
     print(f"      The Rust builder path (--rust-builder) is retired: its image cannot boot this kernel (FB-004).")
+
+
+def find_x86_64_elf(path: str) -> Optional[str]:
+    # Some Windows compiler drivers append .exe even for ELF output.
+    for candidate in (path, path + '.exe'):
+        try:
+            with open(candidate, 'rb') as f:
+                header = f.read(64)
+        except FileNotFoundError:
+            continue
+        if (
+            len(header) == 64
+            and header[:7] == b'\x7fELF\x02\x01\x01'  # ELF64, little endian, version 1
+            and struct.unpack_from('<HHI', header, 16) in ((2, 62, 1), (3, 62, 1))
+        ):
+            # ET_EXEC or ET_DYN (PIE), EM_X86_64, EV_CURRENT.
+            return candidate
+    print(f"  ERROR: Expected an x86_64 ELF executable at {path} or {path}.exe")
+    return None
+
+
+def build_initrd(work_dir: str, kernel_dir: str) -> bytes:
+    """
+    Build initrd.tar with vDSO-enabled userspace binaries.
+    
+    Structure:
+      /init                 → vDSO-enabled init (statically linked with vdso_libc)
+      /bin/sash             → vDSO-enabled shell
+      /lib/vdso_libc.a      → static archive (for future dynamic userspace)
+      /etc/vdso.conf        → optional: disable_vdso=0, log_fallback=1
+    
+    Returns the initrd.tar bytes, or empty bytes if build tools not available.
+    """
+    import tempfile
+    import tarfile
+    
+    print("Building initrd.tar...")
+    
+    if os.name == 'nt':
+        toolchains = [
+            ('x86_64-elf-gcc', 'x86_64-elf-ar'),
+            ('x86_64-linux-musl-gcc', 'x86_64-linux-musl-ar'),
+            ('x86_64-linux-gnu-gcc', 'x86_64-linux-gnu-ar'),
+        ]
+    else:
+        toolchains = [('musl-gcc', 'ar'), ('gcc', 'ar')]
+
+    for cc, ar in toolchains:
+        compiler = shutil.which(cc)
+        archiver = shutil.which(ar)
+        if compiler and archiver:
+            break
+    else:
+        programs = ' or '.join(f'{cc} with {ar}' for cc, ar in toolchains)
+        print(f"WARNING: Install {programs} to build the vDSO initrd. Skipping.")
+        return b''
+
+    # Find userspace/libc relative to the script location
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    workspace_root = os.path.dirname(script_dir)
+    userspace_dir = os.path.join(workspace_root, 'userspace', 'libc')
+    userspace_dir = os.path.abspath(userspace_dir)
+    
+    # Both programs enter at their own _start and have no libc startup code.
+    cflags = ['-ffreestanding', '-fno-stack-protector', '-O0', '-march=x86-64', '-Wall', '-Wextra']
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Build vdso_libc.a
+        vdso_libc_a = os.path.join(tmpdir, 'vdso_libc.a')
+        vdso_libc_c = os.path.join(userspace_dir, 'vdso_libc.c')
+        vdso_libc_o = os.path.join(tmpdir, 'vdso_libc.o')
+        
+        print(f"  Compiling vdso_libc.c with {compiler}...")
+        try:
+            ret = subprocess.run([
+                compiler, *cflags,
+                '-c', vdso_libc_c, '-o', vdso_libc_o
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
+        if ret.returncode != 0:
+            print(f"  ERROR: Failed to compile vdso_libc.c: {ret.stderr}")
+            return b''
+        
+        # Create static archive
+        try:
+            ret = subprocess.run([archiver, 'rcs', vdso_libc_a, vdso_libc_o], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run archiver {archiver}: {exc}")
+            return b''
+        if ret.returncode != 0:
+            print(f"  ERROR: Failed to create vdso_libc.a: {ret.stderr}")
+            return b''
+        print(f"  Created {vdso_libc_a}")
+        
+        # Create minimal init.c
+        init_c = os.path.join(tmpdir, 'init.c')
+        with open(init_c, 'w') as f:
+            f.write('''/*
+ * Minimal init - vDSO-enabled
+ * Mounts filesystems, starts shell
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "vdso_libc.h"
+
+/* Syscall numbers */
+#define SYS_write   1
+#define SYS_exit    60
+#define SYS_mount  165
+#define SYS_openat 257
+#define SYS_execve 59
+#define SYS_wait4  260
+
+static inline long syscall0(long n) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall1(long n, long a) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall2(long n, long a, long b) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall3(long n, long a, long b, long c) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall5(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void puts(const char *s) {
+    size_t len = 0;
+    while (s[len]) len++;
+    syscall3(SYS_write, 1, (long)s, len);
+}
+
+static void puthex(uint64_t v) {
+    char buf[17];
+    for (int i = 15; i >= 0; i--) {
+        int nibble = (v >> (i * 4)) & 0xF;
+        buf[15 - i] = nibble < 10 ? '0' + nibble : 'a' + nibble - 10;
+    }
+    buf[16] = '\\n';
+    syscall3(SYS_write, 1, (long)buf, 17);
+}
+
+void _start(void) {
+    puts("=== Vahi Kernel Init (vDSO-enabled) ===\\n");
+    
+    /* Test vDSO */
+    struct timespec ts;
+    if (clock_gettime(1, &ts) == 0) {
+        puts("CLOCK_MONOTONIC: ");
+        puthex(ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+        puts(" ns\\n");
+    }
+    
+    long pid = getpid();
+    puts("PID: ");
+    puthex(pid);
+    puts("\\n");
+    
+    unsigned cpu;
+    if (getcpu(&cpu, NULL) == 0) {
+        puts("CPU: ");
+        puthex(cpu);
+        puts("\\n");
+    }
+    
+    puts("Starting shell...\\n");
+    
+    /* Exec sash */
+    const char *argv[] = { "/bin/sash", NULL };
+    const char *envp[] = { NULL };
+    syscall3(SYS_execve, (long)"/bin/sash", (long)argv, (long)envp);
+    
+    /* If execve returns, something went wrong */
+    puts("Failed to exec sash\\n");
+    syscall1(SYS_exit, 1);
+}
+''')
+        
+        # Compile init
+        init_bin = os.path.join(tmpdir, 'init')
+        print(f"  Compiling init with {compiler}...")
+        try:
+            ret = subprocess.run([
+                compiler, *cflags, '-static', '-nostartfiles',
+                '-I', userspace_dir,
+                init_c, vdso_libc_a, '-o', init_bin
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
+        if ret.returncode != 0:
+            print(f"  ERROR: Failed to compile init: {ret.stderr}")
+            return b''
+        init_bin = find_x86_64_elf(init_bin)
+        if init_bin is None:
+            return b''
+        print(f"  Created {init_bin}")
+        
+        # Create minimal sash.c (simple shell)
+        sash_c = os.path.join(tmpdir, 'sash.c')
+        with open(sash_c, 'w') as f:
+            f.write('''/*
+ * Simple shell (sash) - vDSO-enabled
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "vdso_libc.h"
+
+#define SYS_write   1
+#define SYS_read    0
+#define SYS_exit    60
+#define SYS_fork    57
+#define SYS_execve  59
+#define SYS_wait4   260
+
+static inline long syscall0(long n) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall1(long n, long a) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall2(long n, long a, long b) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long syscall3(long n, long a, long b, long c) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void puts(const char *s) {
+    size_t len = 0;
+    while (s[len]) len++;
+    syscall3(SYS_write, 1, (long)s, len);
+}
+
+static void puthex(uint64_t v) {
+    char buf[17];
+    for (int i = 15; i >= 0; i--) {
+        int nibble = (v >> (i * 4)) & 0xF;
+        buf[15 - i] = nibble < 10 ? '0' + nibble : 'a' + nibble - 10;
+    }
+    buf[16] = '\\n';
+    syscall3(SYS_write, 1, (long)buf, 17);
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int read_line(char *buf, size_t max) {
+    size_t i = 0;
+    int overlong = 0;
+    while (1) {
+        char c;
+        long r = syscall3(SYS_read, 0, (long)&c, 1);
+        if (r <= 0) break;
+        if (c == '\\n' || c == '\\r') {
+            break;
+        }
+        if (i < max - 1) {
+            buf[i++] = c;
+        } else {
+            overlong = 1;
+        }
+    }
+    buf[i] = 0;
+    if (overlong) {
+        // First loop already consumed the overlong line through its newline.
+        // No second drain needed; just reject the line.
+        return -1; // Reject overlong line
+    }
+    return i;
+}
+
+void _start(void) {
+    /* Initialize vDSO wrapper from auxv if available.
+     * Note: execve'd programs don't receive auxv directly; this is best-effort. */
+    extern char **environ;
+    if (environ) {
+        char **env = environ;
+        while (*env) env++;
+        if (*env) {
+            vdso_libc_init((const Elf64_auxv_t *)env);
+        }
+    }
+    
+    puts("=== sash vDSO shell ===\\n");
+    puts("Commands: help, time, pid, cpu, exit\\n");
+    
+    char line[256];
+    while (1) {
+        puts("sash> ");
+        if (read_line(line, sizeof(line)) == 0) continue;
+        
+        if (line[0] == 0) continue;
+        
+        if (streq(line, "help")) {
+            puts("help  - show this help\\n");
+            puts("time  - show current time via vDSO\\n");
+            puts("pid   - show current PID via vDSO\\n");
+            puts("cpu   - show current CPU via vDSO\\n");
+            puts("exit  - exit shell\\n");
+        } else if (streq(line, "time")) {
+            struct timespec ts;
+            if (clock_gettime(1, &ts) == 0) {
+                puts("MONOTONIC: ");
+                puthex(ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+                puts(" ns\\n");
+            }
+            if (clock_gettime(0, &ts) == 0) {
+                puts("REALTIME:  ");
+                puthex(ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+                puts(" ns\\n");
+            }
+        } else if (streq(line, "pid")) {
+            puts("PID: ");
+            puthex(getpid());
+            puts("\\n");
+        } else if (streq(line, "cpu")) {
+            unsigned cpu;
+            if (getcpu(&cpu, NULL) == 0) {
+                puts("CPU: ");
+                puthex(cpu);
+                puts("\\n");
+            }
+        } else if (streq(line, "exit")) {
+            break;
+        } else {
+            puts("Unknown command: ");
+            puts(line);
+            puts("\\n");
+        }
+    }
+    
+    puts("Goodbye!\\n");
+    syscall1(SYS_exit, 0);
+}
+''')
+        
+        # Compile sash
+        sash_bin = os.path.join(tmpdir, 'sash')
+        print(f"  Compiling sash with {compiler}...")
+        try:
+            ret = subprocess.run([
+                compiler, *cflags, '-static', '-nostartfiles',
+                '-I', userspace_dir,
+                sash_c, vdso_libc_a, '-o', sash_bin
+            ], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  WARNING: Failed to run compiler {compiler}: {exc}")
+            return b''
+        if ret.returncode != 0:
+            print(f"  ERROR: Failed to compile sash: {ret.stderr}")
+            return b''
+        sash_bin = find_x86_64_elf(sash_bin)
+        if sash_bin is None:
+            return b''
+        print(f"  Created {sash_bin}")
+        
+        # Create vdso.conf
+        vdso_conf = os.path.join(tmpdir, 'vdso.conf')
+        with open(vdso_conf, 'w') as f:
+            f.write('# vDSO configuration\\n')
+            f.write('disable_vdso=0\\n')
+            f.write('log_fallback=1\\n')
+        
+        # Create initrd.tar
+        initrd_path = os.path.join(tmpdir, 'initrd.tar')
+        with tarfile.open(initrd_path, 'w') as tar:
+            # Add init
+            tar.add(init_bin, arcname='init')
+            # Add sash
+            tar.add(sash_bin, arcname='bin/sash')
+            # Add vdso_libc.a
+            tar.add(vdso_libc_a, arcname='lib/vdso_libc.a')
+            # Add vdso.conf
+            tar.add(vdso_conf, arcname='etc/vdso.conf')
+        
+        with open(initrd_path, 'rb') as f:
+            initrd_data = f.read()
+        
+        print(f"  Created initrd.tar: {len(initrd_data)} bytes")
+        return initrd_data
 
 
 if __name__ == '__main__':

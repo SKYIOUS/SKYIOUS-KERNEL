@@ -34,3 +34,11 @@ pub mod irq;
 pub mod platform;
 pub mod sync;
 pub mod timer;
+
+/// Test mutex to serialize tests that modify global state (CURRENT_TIMER, PLATFORM).
+/// Since Rust runs tests in parallel, tests that modify these globals must acquire this mutex.
+#[cfg(test)]
+pub static TEST_GLOBAL_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+extern crate std;

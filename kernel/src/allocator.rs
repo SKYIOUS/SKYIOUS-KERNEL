@@ -88,6 +88,7 @@ pub fn init_heap(
     Ok(())
 }
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 pub fn handle_alloc_error(_layout: core::alloc::Layout) -> ! {
     crate::oom_kill();

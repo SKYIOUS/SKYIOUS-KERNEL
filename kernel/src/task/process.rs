@@ -222,6 +222,8 @@ pub struct Process {
     pub stime: core::sync::atomic::AtomicU64,
     pub cutime: core::sync::atomic::AtomicU64,
     pub cstime: core::sync::atomic::AtomicU64,
+    /// Total CPU time consumed by all threads in this process (ns)
+    pub cpu_time_ns: core::sync::atomic::AtomicU64,
     pub boot_ticks: u64,
     pub groups: crate::sync::IrqSafeMutex<alloc::vec::Vec<u32>>,
     /// Process/thread name (up to 15 chars + null)
@@ -234,8 +236,10 @@ pub struct Process {
     pub child_subreaper: core::sync::atomic::AtomicBool,
     /// Timer slack value in nanoseconds
     pub timerslack: core::sync::atomic::AtomicU64,
-    /// Cgroup path (e.g. "/", "/system.slice/docker.service")
-    pub cgroup_path: crate::sync::IrqSafeMutex<String>,
+    /// Immutable cgroup membership snapshot; this kernel has no migration path.
+    pub cgroup_path: String,
+    /// TLS range for userspace (start, end) - set during ELF loading
+    pub tls_range: crate::sync::IrqSafeMutex<Option<(u64, u64)>>,
     // ─── Sub-structs (single Mutex each) ─────────────────────────
     pub memory: Mutex<ProcessMemory>,
     pub files: Mutex<ProcessFiles>,
@@ -498,6 +502,7 @@ impl Process {
             stime: core::sync::atomic::AtomicU64::new(0),
             cutime: core::sync::atomic::AtomicU64::new(0),
             cstime: core::sync::atomic::AtomicU64::new(0),
+            cpu_time_ns: core::sync::atomic::AtomicU64::new(0),
             boot_ticks: crate::interrupts::get_ticks(),
             groups: crate::sync::IrqSafeMutex::new(alloc::vec::Vec::new()),
             name: crate::sync::IrqSafeMutex::new(String::from("init")),
@@ -505,7 +510,8 @@ impl Process {
             dumpable: core::sync::atomic::AtomicBool::new(true),
             child_subreaper: core::sync::atomic::AtomicBool::new(false),
             timerslack: core::sync::atomic::AtomicU64::new(0),
-            cgroup_path: crate::sync::IrqSafeMutex::new(String::from("/")),
+            cgroup_path: String::from("/"),
+            tls_range: crate::sync::IrqSafeMutex::new(None),
             // Sub-structs
             memory: Mutex::new(ProcessMemory {
                 brk: 0,
@@ -717,6 +723,19 @@ impl Process {
                     None => return Err("Program header virtual range overflow"),
                 };
 
+                // Reject any PT_LOAD memory range that intersects the mapped vDSO window.
+                // vDSO is mapped at address_space.vdso_base with MAX_CPUS pages.
+                // Use overflow-safe range intersection check.
+                let vdso_base = address_space.vdso_base;
+                let vdso_end = vdso_base + (crate::task::scheduler::MAX_CPUS as u64) * 4096;
+                // Check if [virt_start, virt_end) intersects [vdso_base, vdso_end)
+                let seg_start = virt_start;
+                let seg_end = virt_end;
+                // Overlap exists if: seg_start < vdso_end && vdso_base < seg_end
+                if seg_start < vdso_end && vdso_base < seg_end {
+                    return Err("ELF segment intersects vDSO window");
+                }
+
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
                 if ph.flags().is_write() {
                     flags |= PageTableFlags::WRITABLE;
@@ -779,7 +798,11 @@ impl Process {
                                     .map_err(|_| "Failed to map ELF page")?
                                     .flush();
                             }
-                            crate::memory::frame_info::increment(f.start_address());
+                            crate::memory::frame_info::increment(
+                                crate::memory::frame_info::FrameId::from_phys(
+                                    f.start_address().as_u64(),
+                                ),
+                            );
                             f
                         }
                     };
@@ -969,7 +992,11 @@ impl Process {
                 Some(frame) => frames.push(frame),
                 None => {
                     for f in &frames {
-                        crate::memory::frame_info::decrement(f.start_address());
+                        crate::memory::frame_info::decrement(
+                            crate::memory::frame_info::FrameId::from_phys(
+                                f.start_address().as_u64(),
+                            ),
+                        );
                     }
                     return Err(());
                 }
@@ -987,7 +1014,9 @@ impl Process {
                     .expect("map_to failed")
                     .flush();
             }
-            crate::memory::frame_info::increment(frame.start_address());
+            crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+                frame.start_address().as_u64(),
+            ));
         }
 
         // Add VMA for user stack.
@@ -1017,7 +1046,9 @@ impl Process {
                 .expect("guard page map failed")
                 .flush();
         }
-        crate::memory::frame_info::increment(guard_frame.start_address());
+        crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+            guard_frame.start_address().as_u64(),
+        ));
         self.add_vma(Vma {
             start: guard_addr,
             end: guard_addr + 4096,
@@ -1031,14 +1062,28 @@ impl Process {
 
         // Parse ELF to get PHDR address for AT_PHDR auxv.
         // For a static ELF, program headers live within the first PT_LOAD segment.
-        // AT_PHDR = entry_point + file_offset_of_phdrs (standard ELF layout).
+        // AT_PHDR = first_PT_LOAD.p_vaddr + (e_phoff - first_PT_LOAD.p_offset)
         let mut phdr_addr = 0u64;
         let mut phdr_count = 0u64;
         let mut phdr_entry_size = 0u64;
         if let Ok(elf) = ElfFile::new(elf_data) {
             phdr_count = elf.header.pt2.ph_count() as u64;
             phdr_entry_size = elf.header.pt2.ph_entry_size() as u64;
-            phdr_addr = elf_entry.wrapping_add(elf.header.pt2.ph_offset());
+            let phoff = elf.header.pt2.ph_offset();
+            // Find first PT_LOAD segment to compute PHDR virtual address
+            for ph in elf.program_iter() {
+                if let Ok(xmas_elf::program::Type::Load) = ph.get_type() {
+                    let ph_vaddr = ph.virtual_addr();
+                    let ph_offset = ph.offset();
+                    if phoff >= ph_offset {
+                        phdr_addr = ph_vaddr + (phoff - ph_offset);
+                    } else {
+                        // PHDR before first PT_LOAD (unusual), fall back to entry-based
+                        phdr_addr = elf_entry.wrapping_add(phoff);
+                    }
+                    break;
+                }
+            }
         }
 
         // Helper: write a u64 to the user stack and advance RSP.
@@ -1129,39 +1174,48 @@ impl Process {
         let random_bytes_addr = rsp; // pointer to the 16 random bytes
 
         // AT_NULL (sentinel, pushed first = lowest address)
-        push_u64(0, &mut rsp)?; // type = AT_NULL
+        // Push value first, then type (stack grows down, so type ends up at lower address)
         push_u64(0, &mut rsp)?; // value = 0
+        push_u64(0, &mut rsp)?; // type = AT_NULL
                                 // AT_RANDOM
-        push_u64(25, &mut rsp)?; // type = AT_RANDOM
         push_u64(random_bytes_addr, &mut rsp)?; // value = pointer to random bytes
-                                                // AT_PLATFORM
-        push_u64(15, &mut rsp)?; // type = AT_PLATFORM
+        push_u64(25, &mut rsp)?; // type = AT_RANDOM
+                                 // AT_PLATFORM
         push_u64(0, &mut rsp)?; // value = NULL (no platform string)
-                                // AT_CLKTCK
-        push_u64(17, &mut rsp)?; // type
+        push_u64(15, &mut rsp)?; // type = AT_PLATFORM
+                                 // AT_CLKTCK
         push_u64(100, &mut rsp)?; // value = 100 Hz
-                                  // AT_PAGESZ
-        push_u64(6, &mut rsp)?; // type
+        push_u64(17, &mut rsp)?; // type
+                                 // AT_PAGESZ
         push_u64(4096, &mut rsp)?; // value
-                                   // AT_HWCAP
+        push_u64(6, &mut rsp)?; // type
+                                // AT_HWCAP
+        push_u64(0, &mut rsp)?; // value
         push_u64(16, &mut rsp)?; // type
+                                 // AT_FLAGS
         push_u64(0, &mut rsp)?; // value
-                                // AT_FLAGS
-        push_u64(3, &mut rsp)?; // type
-        push_u64(0, &mut rsp)?; // value
+        push_u64(8, &mut rsp)?; // type = AT_FLAGS (8)
                                 // AT_ENTRY
-        push_u64(9, &mut rsp)?; // type
         push_u64(elf_entry, &mut rsp)?; // value
-                                        // AT_BASE (interpreter base, 0 for static)
-        push_u64(7, &mut rsp)?; // type
+        push_u64(9, &mut rsp)?; // type
+                                // AT_BASE (interpreter base, 0 for static)
         push_u64(0, &mut rsp)?; // value = no interpreter loaded yet
-                                // AT_PHNUM / AT_PHENT / AT_PHDR
-        push_u64(5, &mut rsp)?; // type = AT_PHNUM
-        push_u64(phdr_count, &mut rsp)?;
-        push_u64(4, &mut rsp)?; // type = AT_PHENT
-        push_u64(phdr_entry_size, &mut rsp)?;
-        push_u64(33, &mut rsp)?; // type = AT_PHDR
-        push_u64(phdr_addr, &mut rsp)?;
+        push_u64(7, &mut rsp)?; // type
+                                // AT_SYSINFO_EHDR (vDSO address) - Linux uses 33
+                                // This kernel uses per-CPU vDSO pages at base + cpu_id * 4096.
+                                // AT_SYSINFO_EHDR points to base (CPU 0's page). Userspace computes
+                                // per-CPU page addresses as base + cpu_id * 4096.
+        push_u64(self.address_space.vdso_base, &mut rsp)?; // value = vDSO base virtual address
+        #[cfg(not(target_arch = "x86_64"))]
+        push_u64(0, &mut rsp)?; // value = 0 (no vDSO on other arches)
+        push_u64(33, &mut rsp)?; // type = AT_SYSINFO_EHDR
+                                 // AT_PHNUM / AT_PHENT / AT_PHDR
+        push_u64(phdr_count, &mut rsp)?; // value
+        push_u64(5, &mut rsp)?; // type = AT_PHNUM (5)
+        push_u64(phdr_entry_size, &mut rsp)?; // value
+        push_u64(4, &mut rsp)?; // type = AT_PHENT (4)
+        push_u64(phdr_addr, &mut rsp)?; // value
+        push_u64(3, &mut rsp)?; // type = AT_PHDR (3)
 
         // ── argc ──
         push_u64(argv.len() as u64, &mut rsp)?;

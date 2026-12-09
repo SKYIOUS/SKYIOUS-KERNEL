@@ -140,38 +140,42 @@ fn test_buddy_alloc_order1() -> Result<(), &'static str> {
 }
 
 fn test_refcount_increment_decrement() -> Result<(), &'static str> {
-    use crate::memory::{frame_info, phys};
+    use crate::memory::phys;
     use x86_64::PhysAddr;
     if !phys::is_initialized() {
         return Err("not initialized");
     }
-    frame_info::drain_deferred();
+    crate::memory::frame_info::x86_64_api::drain_deferred();
     let free_before = phys::total_free_frames();
     let f = phys::alloc_frame().ok_or("alloc failed")?;
     let pa = PhysAddr::new(f);
-    if frame_info::count(pa) != 0 {
+    if crate::memory::frame_info::x86_64_api::count(pa) != 0 {
         return Err("allocated frame should have zero initial refcount");
     }
-    frame_info::increment(pa);
-    if frame_info::count(pa) != 1 {
+    crate::memory::frame_info::x86_64_api::increment(pa);
+    if crate::memory::frame_info::x86_64_api::count(pa) != 1 {
         return Err("refcount should increase by 1 after increment");
     }
-    frame_info::increment(pa);
-    if frame_info::count(pa) != 2 || frame_info::decrement(pa) != 1 {
+    crate::memory::frame_info::x86_64_api::increment(pa);
+    if crate::memory::frame_info::x86_64_api::count(pa) != 2
+        || crate::memory::frame_info::x86_64_api::decrement(pa) != 1
+    {
         return Err("shared frame should retain one reference after decrement");
     }
-    frame_info::drain_deferred();
+    crate::memory::frame_info::x86_64_api::drain_deferred();
     if phys::is_free(f) {
         return Err("referenced frame must not be freed");
     }
-    if frame_info::decrement(pa) != 0 || frame_info::count(pa) != 0 {
+    if crate::memory::frame_info::x86_64_api::decrement(pa) != 0
+        || crate::memory::frame_info::x86_64_api::count(pa) != 0
+    {
         return Err("final decrement should return refcount to zero");
     }
     if phys::is_free(f) {
         return Err("zero-refcount frame should wait for deferred drain");
     }
     // The zero transition transfers ownership to the deferred queue.
-    frame_info::drain_deferred();
+    crate::memory::frame_info::x86_64_api::drain_deferred();
     if !phys::is_free(f) || phys::total_free_frames() != free_before {
         return Err("deferred drain should free the frame exactly once");
     }

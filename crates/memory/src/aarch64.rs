@@ -70,14 +70,14 @@ pub fn virt_to_phys(virt: u64) -> Option<u64> {
     let table_pa = active_table_phys();
 
     // Walk L0
-    let l0_entry = read_pt_entry(table_pa, l0_idx)?;
+    let l0_entry = unsafe { read_pt_entry(table_pa, l0_idx)? };
     if l0_entry & DESC_TYPE_MASK != DESC_TYPE_TABLE {
         return None;
     }
     let l1_pa = l0_entry & 0x0000_FFFF_FFFF_F000;
 
     // Walk L1 (can be a 1GB block)
-    let l1_entry = read_pt_entry(l1_pa, l1_idx)?;
+    let l1_entry = unsafe { read_pt_entry(l1_pa, l1_idx)? };
     let l1_type = l1_entry & DESC_TYPE_MASK;
     if l1_type == DESC_TYPE_BLOCK {
         // 1GB block
@@ -89,7 +89,7 @@ pub fn virt_to_phys(virt: u64) -> Option<u64> {
     let l2_pa = l1_entry & 0x0000_FFFF_FFFF_F000;
 
     // Walk L2 (can be a 2MB block)
-    let l2_entry = read_pt_entry(l2_pa, l2_idx)?;
+    let l2_entry = unsafe { read_pt_entry(l2_pa, l2_idx)? };
     let l2_type = l2_entry & DESC_TYPE_MASK;
     if l2_type == DESC_TYPE_BLOCK {
         // 2MB block
@@ -101,7 +101,7 @@ pub fn virt_to_phys(virt: u64) -> Option<u64> {
     let l3_pa = l2_entry & 0x0000_FFFF_FFFF_F000;
 
     // Walk L3 (must be a page)
-    let l3_entry = read_pt_entry(l3_pa, l3_idx)?;
+    let l3_entry = unsafe { read_pt_entry(l3_pa, l3_idx)? };
     if l3_entry & DESC_TYPE_MASK != DESC_TYPE_PAGE {
         return None;
     }
@@ -170,10 +170,27 @@ pub fn make_table_desc(next_table_pa: u64) -> u64 {
 
 /// Allocate a zeroed page for use as a page table.
 /// Returns the physical address of the new table.
+///
+/// The page tables below are addressed by physical address, so the page is
+/// taken from the kernel heap and its physical address resolved through the
+/// direct map.
 pub fn alloc_frame_pa() -> Option<u64> {
-    // Use the buddy allocator's internal allocation directly via raw access.
-    // This avoids the x86_64 crate's PhysFrame/PhysAddr types.
-    buddy_alloc_frame_raw()
+    let layout =
+        core::alloc::Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize).ok()?;
+    // SAFETY: `layout` has non-zero size. The block is deliberately leaked:
+    // a page table lives as long as the address space that references it.
+    let virt = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if virt.is_null() {
+        return None;
+    }
+    match virt_to_phys(virt as u64) {
+        Some(pa) => Some(pa),
+        None => {
+            // SAFETY: `virt` came from `alloc_zeroed` with the same `layout`.
+            unsafe { alloc::alloc::dealloc(virt, layout) };
+            None
+        }
+    }
 }
 
 /// Clone the kernel page tables into a new page table hierarchy for a process.
@@ -274,18 +291,6 @@ fn walk_or_create(table_pa: u64, index: usize, phys_offset: u64) -> Option<u64> 
         entry_ptr.write_volatile(new_desc);
         Some(new_table_pa)
     }
-}
-
-/// Allocate a zeroed page for page table use.
-fn buddy_alloc_frame_raw() -> Option<u64> {
-    crate::buddy::allocate_raw_frame_addr().map(|pa| {
-        let phys_offset = crate::PHYSICAL_MEMORY_OFFSET.get().copied().unwrap_or(0);
-        let virt = phys_offset + pa;
-        unsafe {
-            core::ptr::write_bytes(virt as *mut u8, 0, PAGE_SIZE as usize);
-        }
-        pa
-    })
 }
 
 /// Copy data from user space to kernel space.

@@ -60,6 +60,9 @@ pub struct AddressSpace {
     pub cow_stats: CowStats,
     /// Total user-space pages mapped (for monitoring).
     pub user_page_count: u64,
+    /// Per-process vDSO base address (ASLR). Page-aligned.
+    /// Fixed for init process; randomized for execve'd processes.
+    pub vdso_base: u64,
 }
 
 impl AddressSpace {
@@ -94,6 +97,7 @@ impl AddressSpace {
             isolation_mode: IsolationMode::Normal,
             cow_stats: CowStats::new(),
             user_page_count: 0,
+            vdso_base: 0, // Will be set by caller (execve randomizes, boot uses fixed)
         })
     }
 
@@ -107,7 +111,7 @@ impl AddressSpace {
     }
 
     /// Returns the physical address of the PML4.
-    pub fn _pml4_phys(&self) -> PhysFrame {
+    pub fn pml4_frame(&self) -> PhysFrame {
         self.pml4_frame
     }
 
@@ -226,6 +230,7 @@ impl AddressSpace {
             isolation_mode: IsolationMode::Normal,
             cow_stats: CowStats::new(),
             user_page_count: 0,
+            vdso_base: self.vdso_base, // Fork inherits parent's vDSO base
         })
     }
 
@@ -267,7 +272,9 @@ impl AddressSpace {
             dst_table[index].set_addr(entry.addr(), flags);
 
             // Increment refcount for the physical frame
-            crate::frame_info::increment(entry.addr());
+            crate::frame_info::increment(crate::frame_info::FrameId::from_phys(
+                entry.addr().as_u64(),
+            ));
 
             return Some(());
         }
@@ -317,7 +324,9 @@ impl AddressSpace {
                 if flags.contains(PageTableFlags::HUGE_PAGE) {
                     // 1 GiB huge page — free the frame
                     if let Ok(frame) = pml4[p4_idx].frame() {
-                        crate::frame_info::decrement(frame.start_address());
+                        crate::frame_info::decrement(crate::frame_info::FrameId::from_phys(
+                            frame.start_address().as_u64(),
+                        ));
                     }
                     continue;
                 }
@@ -347,7 +356,9 @@ impl AddressSpace {
             if level == 1 || flags.contains(PageTableFlags::HUGE_PAGE) {
                 // Leaf page: decrement refcount
                 if let Ok(frame) = table[i].frame() {
-                    crate::frame_info::decrement(frame.start_address());
+                    crate::frame_info::decrement(crate::frame_info::FrameId::from_phys(
+                        frame.start_address().as_u64(),
+                    ));
                 }
             } else {
                 // Non-leaf: recurse into child table
@@ -409,7 +420,9 @@ impl AddressSpace {
         }
 
         let old_frame = entry.frame().ok()?;
-        let ref_count = crate::frame_info::count(old_frame.start_address());
+        let ref_count = crate::frame_info::count(crate::frame_info::FrameId::from_phys(
+            old_frame.start_address().as_u64(),
+        ));
 
         // Promote flags: make writable and clear the COW bit (bit 9).
         let writable_flags = {
@@ -426,7 +439,9 @@ impl AddressSpace {
             let new_ptr = (virt_offset + new_frame.start_address().as_u64()).as_mut_ptr::<u8>();
             core::ptr::copy_nonoverlapping(old_ptr, new_ptr, 4096);
             entry.set_frame(new_frame, writable_flags);
-            crate::frame_info::decrement(old_frame.start_address());
+            crate::frame_info::decrement(crate::frame_info::FrameId::from_phys(
+                old_frame.start_address().as_u64(),
+            ));
         } else {
             // Only one reference — promote in place
             entry.set_flags(writable_flags);

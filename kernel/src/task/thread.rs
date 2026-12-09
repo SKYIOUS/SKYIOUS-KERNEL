@@ -184,7 +184,18 @@ pub struct Thread {
     pub affinity_mask: u64,
     // ── FPU state (x86_64 only) ────────────────────────────────
     #[cfg(target_arch = "x86_64")]
-    pub fpu_state: Option<Box<FpuArea>>,
+    pub fpu_state: Option<Box<FpuArea>>, // — SCHED_DEADLINE fields ——————————————————————————
+    /// Absolute deadline (ns since boot) for SCHED_DEADLINE
+    pub sched_deadline: u64,
+    /// Runtime budget (ns) for SCHED_DEADLINE
+    pub sched_runtime: u64,
+    /// Period (ns) for SCHED_DEADLINE
+    pub sched_period: u64,
+    // — Per-thread CPU time accounting (ns) ——————————————————————————————————
+    /// Total CPU time consumed by this thread (ns)
+    pub cpu_time_ns: u64,
+    /// TSC value when this thread started its current time slice (for charging on switch-out)
+    pub slice_start_tsc: u64,
 }
 
 /// Maximum stride value (virtual time units). Must be >> max threads.
@@ -348,6 +359,13 @@ impl Thread {
             rr_time_slice: 0,
             sched_class: 0,                    // SCHED_NORMAL
             affinity_mask: 0xFFFFFFFFFFFFFFFF, // All CPUs
+            // SCHED_DEADLINE fields
+            sched_deadline: 0,
+            sched_runtime: 0,
+            sched_period: 0,
+            // Per-thread CPU time accounting
+            cpu_time_ns: 0,
+            slice_start_tsc: 0,
 
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
@@ -452,6 +470,13 @@ impl Thread {
             rr_time_slice: 0, // RR child starts with fresh quantum
             sched_class: self.sched_class,
             affinity_mask: self.affinity_mask,
+            // SCHED_DEADLINE fields
+            sched_deadline: self.sched_deadline,
+            sched_runtime: self.sched_runtime,
+            sched_period: self.sched_period,
+            // Per-thread CPU time accounting
+            cpu_time_ns: 0,
+            slice_start_tsc: 0,
 
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
@@ -544,6 +569,13 @@ impl Thread {
             rr_time_slice: 0,
             sched_class: self.sched_class,
             affinity_mask: self.affinity_mask,
+            // SCHED_DEADLINE fields
+            sched_deadline: self.sched_deadline,
+            sched_runtime: self.sched_runtime,
+            sched_period: self.sched_period,
+            // Per-thread CPU time accounting
+            cpu_time_ns: 0,
+            slice_start_tsc: 0,
         })
     }
 
@@ -631,6 +663,13 @@ impl Thread {
             rr_time_slice: 0,
             sched_class: self.sched_class,
             affinity_mask: self.affinity_mask,
+            // SCHED_DEADLINE fields
+            sched_deadline: self.sched_deadline,
+            sched_runtime: self.sched_runtime,
+            sched_period: self.sched_period,
+            // Per-thread CPU time accounting
+            cpu_time_ns: 0,
+            slice_start_tsc: 0,
 
             #[cfg(target_arch = "x86_64")]
             fpu_state: None,
@@ -698,6 +737,13 @@ impl Thread {
             rr_time_slice: 0,
             sched_class: self.sched_class,
             affinity_mask: self.affinity_mask,
+            // SCHED_DEADLINE fields
+            sched_deadline: self.sched_deadline,
+            sched_runtime: self.sched_runtime,
+            sched_period: self.sched_period,
+            // Per-thread CPU time accounting
+            cpu_time_ns: 0,
+            slice_start_tsc: 0,
         })
     }
 }
@@ -860,37 +906,57 @@ core::arch::global_asm!(
 ///
 /// Requires valid GDT user-mode segments. `entry` must be a canonical
 /// user-mode address. This function never returns.
-pub unsafe fn jump_to_usermode(entry: u64, user_rsp: u64) -> ! {
+pub unsafe fn jump_to_usermode(entry: u64, user_rsp: u64, tls_range: Option<(u64, u64)>) -> ! {
     use crate::gdt;
+
     let selectors = gdt::get_selectors();
 
     let ss = selectors.user_data_selector.0 | 3;
     let cs = selectors.user_code_selector.0 | 3;
     let rflags = 0x202; // IF=1, IOPL=0
 
-    // SAFETY: We are switching to Ring 3. This is inherently unsafe and requires
-    // valid user-mode segments to be present in the GDT.
     // NOTE: Do NOT `mov gs, ax` — that would reset GS base to 0 (user segment).
     // The syscall entry code uses `swapgs` to get the PerCpuData GS base; we must
     // preserve the GS base by skipping `mov gs, ax`. Then swapgs back before iretq
     // so that the next syscall entry can swap it in again.
-    core::arch::asm!(
-        "mov ds, ax",
-        "mov es, ax",
-        "mov fs, ax",
-        "swapgs",
-        "mov rdi, rsi",  // Pass user_rsp to _start so it can read argc/argv from stack
-        "push rax",      // SS
-        "push rsi",      // RSP
-        "push r8",       // RFLAGS
-        "push rcx",      // CS
-        "push rdx",      // RIP
-        "iretq",
-        in("rax") ss as u64,
-        in("rsi") user_rsp,
-        in("r8") rflags,
-        in("rcx") cs as u64,
-        in("rdx") entry,
-        options(noreturn)
-    );
+    // The return frame lives on the kernel stack. A frame in userspace-writable
+    // memory could be rewritten by a sibling thread between the last check and
+    // `iretq`, letting it choose its own CS/RIP (privilege escalation).
+    // Order is what iretq pops: RIP, CS, RFLAGS, RSP, SS.
+    let frame: [u64; 5] = [entry, cs as u64, rflags, user_rsp, ss as u64];
+    let frame_addr = core::ptr::addr_of!(frame) as u64;
+
+    // FS base for TLS. For static TLS (musl) the thread pointer is the END of
+    // the TLS segment.
+    if let Some((_tls_start, tls_end)) = tls_range {
+        // SAFETY: WRFSBASE writes the FS base to a user address belonging to
+        // this process's mapped TLS segment.
+        unsafe {
+            core::arch::asm!(
+                "wrfsbase {}",
+                in(reg) tls_end,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    // SAFETY: `frame` is a kernel-stack array in the exact order `iretq`
+    // pops. `entry`/`user_rsp` are validated user addresses and both selectors
+    // come from the GDT. `swapgs` precedes `iretq` so user GS is restored, and
+    // `mov gs` is skipped to keep the kernel GS base for the next syscall.
+    unsafe {
+        core::arch::asm!(
+            "mov ds, ax",
+            "mov es, ax",
+            "swapgs",
+            // Pass the original user_rsp to _start in RDI for argc/argv.
+            "mov rdi, rdx",
+            "mov rsp, rsi",
+            "iretq",
+            in("rax") ss as u64,
+            in("rsi") frame_addr,
+            in("rdx") user_rsp,
+            options(noreturn)
+        );
+    }
 }

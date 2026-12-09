@@ -1,0 +1,30 @@
+[mutants]
+# Exclude the kernel crate from the default run: it is a bare-metal `no_main`
+# binary, so `cargo test --no-run -p vahi_kernel` cannot build for the host.
+# Kernel mutants use the QEMU gate as their oracle instead (builder/tests/qemu_gate.rs):
+#   VAHI_QEMU_GATE=1 cargo mutants --in-place -p vahi_kernel \
+#     --file 'kernel/src/vdso/*.rs' --test-package builder --baseline skip --timeout 300
+# `--baseline skip` is required: the baseline builds the mutated package for the
+# host. `--test-package builder` runs the gate, which compiles and boots the
+# mutated kernel with `--cap-lints=allow` so lint fallout is not read as a kill.
+exclude = ["vahi_kernel"]
+
+# Test the library crates instead
+packages = [
+    "vahi-memory",
+    "vahi-crypto",
+    "vahi-hal",
+    "vahi-limine",
+    "vahi-ipc",
+    "vahi-pci",
+    "vahi-syscalls",
+    "vahi-vfs",
+    "vahi-drivers",
+    "vahi-task",
+    "vahi-objects",
+    "vahi-types",
+    "vahi-net",
+    "vahi-arch",
+    "vahi-verified",
+    "vahi-acpi",
+]

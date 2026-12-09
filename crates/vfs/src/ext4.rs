@@ -521,6 +521,27 @@ fn rdtsc() -> u64 {
     (hi as u64) << 32 | lo as u64
 }
 
+#[cfg(target_arch = "aarch64")]
+fn rdtsc() -> u64 {
+    let val: u64;
+    // SAFETY: CNTVCT_EL0 is the unprivileged virtual counter; reading it has
+    // no side effects.
+    unsafe {
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+#[cfg(target_arch = "riscv64")]
+fn rdtsc() -> u64 {
+    let val: u64;
+    // SAFETY: rdtime reads the unprivileged `time` CSR; it has no side effects.
+    unsafe {
+        core::arch::asm!("rdtime {}", out(reg) val, options(nostack, preserves_flags));
+    }
+    val
+}
+
 pub fn mount(device: Arc<Mutex<dyn BlockDevice>>) -> Result<Arc<Ext4FileSystemHandle>, ()> {
     let raw_fs = Ext4FileSystem::new(device)?;
     Ok(Arc::new(Ext4FileSystemHandle { fs: raw_fs }))

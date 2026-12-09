@@ -138,7 +138,9 @@ fn free_segment_pages(pages: &[u64]) {
         crate::memory::buddy::BUDDY_ALLOCATOR
             .lock()
             .deallocate_frame(frame);
-        crate::memory::frame_info::decrement(frame.start_address());
+        crate::memory::frame_info::decrement(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        ));
     }
 }
 
@@ -305,14 +307,20 @@ pub fn sys_shmat(shmid: i32, shmaddr: *const u8, shmflg: i32) -> u64 {
                         ));
                         if let Ok((f, t)) = mapper.unmap(p) {
                             t.flush();
-                            crate::memory::frame_info::decrement(f.start_address());
+                            crate::memory::frame_info::decrement(
+                                crate::memory::frame_info::FrameId::from_phys(
+                                    f.start_address().as_u64(),
+                                ),
+                            );
                         }
                     }
                     return -(errno::Errno::ENOMEM as i64) as u64;
                 }
             }
         }
-        crate::memory::frame_info::increment(frame.start_address());
+        crate::memory::frame_info::increment(crate::memory::frame_info::FrameId::from_phys(
+            frame.start_address().as_u64(),
+        ));
     }
 
     // Add VMA
@@ -380,7 +388,9 @@ pub fn sys_shmdt(shmaddr: *const u8) -> u64 {
     for page in Page::range_inclusive(start_page, end_page) {
         if let Ok((frame, t)) = mapper.unmap(page) {
             t.flush();
-            crate::memory::frame_info::decrement(frame.start_address());
+            crate::memory::frame_info::decrement(crate::memory::frame_info::FrameId::from_phys(
+                frame.start_address().as_u64(),
+            ));
         }
     }
 
@@ -472,11 +482,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> u64 {
 
         IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
             let segments = SHM_SEGMENTS.lock();
-            let seg_id = if cmd == IPC_STAT {
-                shmid as u32
-            } else {
-                shmid as u32
-            };
+            let seg_id = shmid as u32;
             let seg = match segments.get(&seg_id) {
                 Some(s) => s,
                 None => return errno::Errno::EINVAL as u64,

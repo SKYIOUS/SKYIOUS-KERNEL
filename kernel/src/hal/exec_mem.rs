@@ -251,13 +251,16 @@ impl ExecRegion {
     /// Get a mutable pointer to the region's memory (valid while in RW state).
     /// Use this to copy JIT code before calling flip_to_rx().
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.virt.as_mut_ptr() as *mut u8
+        self.virt.as_mut_ptr()
     }
 
     /// Get a function pointer to the executable page.
     /// Must call `flip_to_rx()` first. The returned pointer is valid for execution.
+    #[allow(clippy::unnecessary_cast)]
     pub fn get_fn<T>(&self) -> *const T {
         // Safety: caller must have called flip_to_rx() first
+        // clippy::unnecessary_cast is a false positive here: virt.as_ptr() returns *const u8,
+        // but we need *const T for the generic return type.
         self.virt.as_ptr() as *const T
     }
 }
@@ -314,7 +317,7 @@ mod tests {
         assert_eq!(region.is_rx.load(Ordering::SeqCst), 1);
 
         // Get a function pointer (valid only after flip_to_rx)
-        let _fn: fn() = region.get_fn();
+        let _fn: *const u8 = region.get_fn();
         // In a real test we'd call the function, but here we just verify the ptr is non-null
         assert!(!_fn.is_null());
     }

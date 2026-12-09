@@ -14,7 +14,7 @@ const MQ_PRIO_MAX: u32 = 32768;
 const MQ_MSG_OVERHEAD: u64 = 96;
 
 /// A registered `mq_notify(2)` request. One-shot: removed when it fires.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MqNotify {
     pub owner_pid: u64,
     pub signo: u32,
@@ -217,7 +217,7 @@ impl MqQueue {
     /// Drop the registration if `pid` owns it; a NULL `mq_notify` by any
     /// other process is silently ignored, as on Linux.
     pub fn clear_notify(&mut self, pid: u64) {
-        if self.notify.map_or(false, |n| n.owner_pid == pid) {
+        if self.notify.is_some_and(|n| n.owner_pid == pid) {
             self.notify = None;
         }
     }

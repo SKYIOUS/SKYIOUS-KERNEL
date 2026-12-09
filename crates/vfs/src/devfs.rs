@@ -48,6 +48,7 @@ impl VfsNode for DevNode {
                 }
                 Ok(buf)
             }
+            #[cfg(target_arch = "x86_64")]
             DevNodeInner::Framebuffer => {
                 let h = vahi_drivers::graphics::HEIGHT.load(core::sync::atomic::Ordering::Relaxed);
                 let stride =
@@ -67,6 +68,8 @@ impl VfsNode for DevNode {
                 }
                 Ok(buf)
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            DevNodeInner::Framebuffer => Err(()),
             DevNodeInner::Tty0 => {
                 let n = core::cmp::min(max_len, 256);
                 let mut buf = Vec::with_capacity(n);
@@ -111,6 +114,7 @@ impl VfsNode for DevNode {
             DevNodeInner::Null => Ok(()),
             DevNodeInner::Zero => Ok(()),
             DevNodeInner::Random => Ok(()),
+            #[cfg(target_arch = "x86_64")]
             DevNodeInner::Framebuffer => {
                 let h = vahi_drivers::graphics::HEIGHT.load(core::sync::atomic::Ordering::Relaxed);
                 let stride =
@@ -129,6 +133,8 @@ impl VfsNode for DevNode {
                 }
                 Ok(())
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            DevNodeInner::Framebuffer => Err(()),
             DevNodeInner::Tty0 => {
                 // Skip framebuffer write — the fb pages may not be mapped in
                 // exec'd process address spaces after a fresh AddressSpace::new().
@@ -140,12 +146,17 @@ impl VfsNode for DevNode {
             }
             DevNodeInner::InputEvent(_) => Err(()),
             DevNodeInner::Speaker => {
-                if data.len() >= 8 {
-                    let freq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let dur = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                    vahi_drivers::audio::pcspeaker::beep(freq, dur);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if data.len() >= 8 {
+                        let freq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        let dur = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                        vahi_drivers::audio::pcspeaker::beep(freq, dur);
+                    }
+                    Ok(())
                 }
-                Ok(())
+                #[cfg(not(target_arch = "x86_64"))]
+                Err(())
             }
             DevNodeInner::BlockDevice(_) => Err(()),
         }

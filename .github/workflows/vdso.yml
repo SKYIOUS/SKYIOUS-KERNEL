@@ -1,0 +1,406 @@
+name: VDSO Rollout CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly at 02:00 UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # RUSTFLAGS intentionally omitted: kernel/.cargo/config.toml sets required
+  # rustflags (linker.ld, target-feature=-sse). Setting RUSTFLAGS here would
+  # override them and break the bare-metal build. -D warnings is passed via
+  # cargo --message-format where supported, or via CARGO_ENCODED_RUSTFLAGS
+  # if needed.
+
+jobs:
+  build-kernel:
+    name: Build Kernel (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          target: x86_64-unknown-none
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qemu-system-x86_64 \
+            ovmf \
+            python3 \
+            python3-venv \
+            xorriso \
+            mtools \
+            dosfstools \
+            bison \
+            flex \
+            libssl-dev \
+            pkg-config \
+            musl-tools \
+            gcc-x86-64-linux-gnu \
+            make \
+            tar
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build kernel (self_test features)
+        run: |
+          cd kernel
+          cargo build --target x86_64-unknown-none --features self_test,net,smp,ext4,iommu --release --locked
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vahi_kernel
+          path: target/x86_64-unknown-none/release/vahi_kernel
+          retention-days: 7
+
+  build-userspace:
+    name: Build Userspace (vdso_libc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build vdso_libc.a
+        run: |
+          cd userspace/libc
+          make CC=musl-gcc
+          ls -la vdso_libc_test
+
+      - name: Upload userspace artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vdso_libc_test
+          path: userspace/libc/vdso_libc_test
+          retention-days: 7
+
+  clippy:
+    name: Clippy (all targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          target: x86_64-unknown-none
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run clippy (kernel)
+        run: |
+          cd kernel
+          cargo clippy --target x86_64-unknown-none --features self_test,net,smp,ext4,iommu,uhci,ash,hypervisor,verification,gpu -- -D warnings
+
+      - name: Run clippy (workspace, exclude kernel)
+        run: |
+          cargo clippy --workspace --exclude vahi_kernel --all-targets --all-features --locked -- -D warnings
+
+  qemu-test:
+    name: QEMU Self-Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    needs: [build-kernel, build-userspace]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86_64 ovmf python3 python3-venv
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vahi_kernel
+          path: kernel/target/x86_64-unknown-none/release/
+
+      - name: Download userspace artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vdso_libc_test
+          path: userspace/libc/
+
+      - name: Build boot image with initrd
+        run: |
+          cd builder
+          python3 build_limine_image.py \
+            --kernel ../kernel/target/x86_64-unknown-none/release/vahi_kernel \
+            --output ../bootimage-vahi_kernel.bin \
+            --esp-size 300M
+
+      - name: Run QEMU self-tests
+        id: qemu_test
+        run: |
+          # Find OVMF path
+          OVMF=$(find /usr/share -name 'OVMF.fd' 2>/dev/null | head -1)
+          if [ -z "$OVMF" ]; then
+            echo "ERROR: OVMF.fd not found"
+            exit 1
+          fi
+          python3 tests/run_qemu_tests.py \
+            --image bootimage-vahi_kernel.bin \
+            --ovmf "$OVMF" \
+            --expect-count auto \
+            --timeout 2400 \
+            --qemu-extra "-vga none" \
+            --log qemu_test.log \
+            --serial qemu_serial.log || exit $?
+          if ! grep -q "^TAP version" qemu_serial.log; then
+            echo "ERROR: No TAP output found"
+            exit 1
+          fi
+          if grep -Eq "^not ok [0-9]+ - vdso" qemu_serial.log; then
+            echo "ERROR: VDSO tests failed"
+            exit 1
+          fi
+          VDSO_PASS=$(grep -Ec "^ok [0-9]+ - vdso" qemu_serial.log || true)
+          if [ "$VDSO_PASS" -lt 40 ]; then
+            echo "ERROR: Only $VDSO_PASS vDSO tests passed (expected 40+)"
+            exit 1
+          fi
+          echo "VDSO tests: $VDSO_PASS passed"
+
+      - name: Upload QEMU test logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-test-logs
+          path: |
+            qemu_test.log
+            qemu_serial.log
+            builder/qemu_test.log
+          retention-days: 7
+
+      - name: Check VDSO benchmark warnings
+        if: always()
+        run: |
+          if [ -f qemu_serial.log ]; then
+            # Check for VDSO benchmark warnings (warn-only in TCG)
+            if grep -q "vdso_bench.*WARN" qemu_serial.log; then
+              echo "WARNING: VDSO benchmarks exceeded targets (expected in TCG)"
+            fi
+          else
+            echo "ERROR: No QEMU serial log found"
+            exit 1
+          fi
+
+  nightly-full:
+    name: Nightly Full Test (with KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: github.event_name == 'schedule'
+    needs: [build-kernel, build-userspace, clippy]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install QEMU with KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86_64 ovmf python3 python3-venv cpu-checker
+          echo "KVM available: $(kvm-ok 2>/dev/null || echo 'no')"
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vahi_kernel
+          path: kernel/target/x86_64-unknown-none/release/
+
+      - name: Download userspace artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vdso_libc_test
+          path: userspace/libc/
+
+      - name: Build boot image
+        run: |
+          cd builder
+          python3 build_limine_image.py \
+            --kernel ../kernel/target/x86_64-unknown-none/release/vahi_kernel \
+            --output ../bootimage-vahi_kernel.bin \
+            --esp-size 300M
+
+      - name: Run QEMU with KVM (if available)
+        run: |
+          # Find OVMF path
+          OVMF=$(find /usr/share -name 'OVMF.fd' 2>/dev/null | head -1)
+          if [ -z "$OVMF" ]; then
+            echo "ERROR: OVMF.fd not found"
+            exit 1
+          fi
+          if kvm-ok 2>/dev/null; then
+            echo "Running with KVM acceleration"
+            python3 tests/run_qemu_tests.py \
+              --image bootimage-vahi_kernel.bin \
+              --ovmf "$OVMF" \
+              --expect-count auto \
+              --timeout 2400 \
+              --qemu-extra "-enable-kvm -cpu host -vga none" \
+              --log qemu_kvm_test.log \
+              --serial qemu_kvm_serial.log
+          else
+            echo "KVM not available, running with TCG"
+            python3 tests/run_qemu_tests.py \
+              --image bootimage-vahi_kernel.bin \
+              --ovmf "$OVMF" \
+              --expect-count auto \
+              --timeout 2400 \
+              --qemu-extra "-vga none" \
+              --log qemu_tcg_test.log \
+              --serial qemu_tcg_serial.log
+          fi
+        # continue-on-error: true removed - we want failures to be visible
+
+      - name: Upload nightly test logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-test-logs
+          path: |
+            qemu_kvm_test.log
+            qemu_tcg_test.log
+          retention-days: 14
+
+  security-audit:
+    name: Security Audit Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security audit checks
+        run: |
+          echo "=== Security Audit Checks ==="
+          set -e
+          
+          # Check for unsafe blocks without SAFETY comments (on preceding line)
+          echo "Checking for unsafe blocks without SAFETY comments..."
+          # Match only unsafe { blocks, not unsafe fn/impl/trait or comments/strings
+          UNSAFE_LINES=$(grep -rnE "^\s*unsafe\s+\{" --include="*.rs" kernel/src || true)
+          if [ -n "$UNSAFE_LINES" ]; then
+            MISSING=0
+            while IFS= read -r line; do
+              file=$(echo "$line" | cut -d: -f1)
+              lnum=$(echo "$line" | cut -d: -f2)
+              # Check preceding line for SAFETY comment
+              prev=$(sed -n "$((lnum-1))p" "$file" 2>/dev/null || true)
+              if ! echo "$prev" | grep -qE "//\s*SAFETY:"; then
+                echo "ERROR: unsafe at $file:$lnum has no SAFETY comment on preceding line"
+                echo "  $line"
+                MISSING=1
+              fi
+            done <<< "$UNSAFE_LINES"
+            if [ "$MISSING" -eq 1 ]; then
+              exit 1
+            fi
+          fi
+          echo "All unsafe blocks have SAFETY comments ✓"
+          
+          # Check for println! usage in kernel (non-test directories)
+          echo "Checking for println! in kernel..."
+          # Exclude serial_println!, kprintln!, and other prefixed variants
+          PRINTLN_MATCHES=$(grep -rn "println!" --include="*.rs" kernel/src --exclude-dir=tests --exclude-dir=test 2>/dev/null | grep -vE "(serial_|k|debug_|trace_|info_|warn_|error_)println!" || true)
+          if [ -n "$PRINTLN_MATCHES" ]; then
+            COUNT=$(echo "$PRINTLN_MATCHES" | wc -l)
+            echo "ERROR: Found $COUNT println! calls in kernel (should use serial_write)"
+            echo "$PRINTLN_MATCHES" | head -10
+            exit 1
+          fi
+          echo "No println! in kernel ✓"
+          
+          # Check for std imports in kernel (non-test directories)
+          echo "Checking for std imports in kernel..."
+          STD_MATCHES=$(grep -rn "use std::" --include="*.rs" kernel/src --exclude-dir=tests --exclude-dir=test 2>/dev/null || true)
+          if [ -n "$STD_MATCHES" ]; then
+            echo "ERROR: Found std imports in kernel (kernel is #![no_std])"
+            echo "$STD_MATCHES"
+            exit 1
+          fi
+          echo "No std imports in kernel ✓"
+
+      - name: Verify vDSO implementation
+        run: |
+          echo "=== vDSO Implementation Checks ==="
+          set -e
+          
+          # Check vDSO page flags (multi-line pattern)
+          if grep -rh -A2 "USER_ACCESSIBLE" kernel/src/vdso/ | grep -q "NO_EXECUTE"; then
+            echo "vDSO page flags: USER_ACCESSIBLE | NO_EXECUTE ✓"
+          else
+            echo "ERROR: vDSO page flags missing USER_ACCESSIBLE | NO_EXECUTE"
+            exit 1
+          fi
+          
+          # Check kernel writes via HHDM, not copy_to_user
+          if grep -rq "copy_to_user.*vdso" kernel/src/vdso/; then
+            echo "ERROR: Kernel writes to vDSO via copy_to_user (should use HHDM)"
+            exit 1
+          else
+            echo "vDSO writes use HHDM ✓"
+          fi
+          
+          # Check seqlock protocol: both seq and pid_cpu_seq use AtomicU64
+          if grep -rq "seq.*AtomicU64" kernel/src/vdso/ && grep -rq "pid_cpu_seq.*AtomicU64" kernel/src/vdso/; then
+            echo "Two independent seqlocks present ✓"
+          else
+            echo "ERROR: Missing expected seqlocks"
+            exit 1
+          fi
+          
+          # Check Release ordering used in vdso writers
+          if grep -rq "Ordering::Release" kernel/src/vdso/; then
+            echo "Release ordering used for writers ✓"
+          else
+            echo "ERROR: Release ordering not found"
+            exit 1
+          fi

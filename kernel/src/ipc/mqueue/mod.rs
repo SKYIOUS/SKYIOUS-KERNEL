@@ -109,14 +109,22 @@ impl Caller {
 /// `ptr` must be null or a userspace pointer; the range is validated by
 /// `read_user_string`.
 unsafe fn read_name(ptr: *const u8) -> Result<String, Errno> {
-    let name = user_access::read_user_string(ptr, NAME_MAX + 1).map_err(|_| Errno::EFAULT)?;
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        return Err(Errno::EACCES);
+    use crate::syscalls::user_access::UserStringError;
+    const MAX: usize = NAME_MAX + 1;
+    match user_access::read_user_string(ptr, MAX) {
+        Ok(name) => {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return Err(Errno::EACCES);
+            }
+            if name.len() > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            Ok(name)
+        }
+        Err(UserStringError::Fault) => Err(Errno::EFAULT),
+        Err(UserStringError::NoNul) => Err(Errno::ENAMETOOLONG),
+        Err(UserStringError::InvalidUtf8) => Err(Errno::EFAULT),
     }
-    if name.len() > NAME_MAX {
-        return Err(Errno::ENAMETOOLONG);
-    }
-    Ok(name)
 }
 
 /// Copy mq_attr from userspace. Validation is per-caller: creation checks the

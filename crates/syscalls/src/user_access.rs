@@ -21,6 +21,17 @@
 
 extern crate alloc;
 
+/// Error type for user string reading, distinguishing fault from "no NUL".
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UserStringError {
+    /// Invalid pointer or page fault.
+    Fault,
+    /// No null terminator within max_len.
+    NoNul,
+    /// Invalid UTF-8 sequence.
+    InvalidUtf8,
+}
+
 #[cfg(target_os = "none")]
 extern "Rust" {
     fn vahi_kernel_copy_from_user(dst: &mut [u8], src: *const u8) -> Result<(), ()>;
@@ -28,7 +39,7 @@ extern "Rust" {
     fn vahi_kernel_read_user_string(
         ptr: *const u8,
         max_len: usize,
-    ) -> Result<alloc::string::String, ()>;
+    ) -> Result<alloc::string::String, UserStringError>;
 }
 
 /// Copy data from user space to kernel space.
@@ -91,11 +102,10 @@ pub fn user_copy_active() -> bool {
 /// # Safety
 /// `ptr` must be a valid user-space pointer.
 #[cfg(target_os = "none")]
-#[allow(clippy::result_unit_err)]
 pub unsafe fn read_user_string(
     ptr: *const u8,
     max_len: usize,
-) -> Result<alloc::string::String, ()> {
+) -> Result<alloc::string::String, UserStringError> {
     // SAFETY: same contract as the kernel export.
     unsafe { vahi_kernel_read_user_string(ptr, max_len) }
 }
@@ -107,12 +117,11 @@ pub unsafe fn read_user_string(
 ///
 /// `ptr` must be a valid user-space pointer.
 #[cfg(not(target_os = "none"))]
-#[allow(clippy::result_unit_err)]
 pub unsafe fn read_user_string(
     _ptr: *const u8,
     _max_len: usize,
-) -> Result<alloc::string::String, ()> {
-    Err(())
+) -> Result<alloc::string::String, UserStringError> {
+    Err(UserStringError::Fault)
 }
 
 /// Stub: abort an in-progress user memory copy.
